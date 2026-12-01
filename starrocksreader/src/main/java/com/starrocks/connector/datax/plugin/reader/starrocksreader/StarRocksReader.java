@@ -99,12 +99,24 @@ public class StarRocksReader extends Reader {
             try {
                 FlightQuery.read(location(slice), slice.getString("username"), slice.getString("password", ""),
                         slice.getString("querySql"), slice.getLong("maxMemoryBytes", DEFAULT_MEMORY_BYTES), sender);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw DataXException.asDataXException(CommonErrorCode.SHUT_DOWN_TASK, "Flight read interrupted", e);
             } catch (Exception e) {
+                if (Thread.currentThread().isInterrupted() || causedByInterrupt(e)) {
+                    Thread.currentThread().interrupt();
+                    DataXException shutdown = new DataXException(CommonErrorCode.SHUT_DOWN_TASK, "Flight read interrupted");
+                    shutdown.initCause(e);
+                    throw shutdown;
+                }
                 throw DataXException.asDataXException(CommonErrorCode.RUNTIME_ERROR, "StarRocks Flight read failed", e);
             }
+        }
+
+        private static boolean causedByInterrupt(Throwable failure) {
+            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                if (cause instanceof InterruptedException) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override

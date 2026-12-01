@@ -8,6 +8,10 @@
 2. 在本仓库运行 `./build.sh starrocksreader`。将生成的 `starrocksreader.tar.gz` 解压到 DataX 安装目录的 `plugin/reader/` 下。阿里上游的 JDBC reader 也使用 `starrocksreader` 这个名字，部署时请选择独立的 DataX 安装目录，或先移走旧插件目录，避免混用两个实现的 JAR。
 3. 复制 [job.json](job.json)，按实际集群修改连接地址、账号、密码和查询。示例用 `streamwriter` 打印结果。
 
+如果 TLS 在负载均衡器终止，请让 FE 代理公布 DataX 可达的 TLS 地址。例如，服务端可将 `arrow_flight_proxy` 配置为 `grpcs://flight.example.com:443`，对应的 reader 参数 `flightUri` 为 `grpc+tls://flight.example.com:443`。
+
+通过负载均衡器或 SSH 隧道读取时，FE 可能公布内网地址。如果候选地址均不可达、不能凭 ticket 取数，或不符合 TLS 要求，且当前 ticket 尚未输出任何行，reader 会用原先认证的 FE 连接再取一次同一张 ticket。FE 代理可以处理代理 ticket。仅能由 BE 处理的 ticket 仍需要从 DataX 直连相应的 BE。长查询遇到负载均衡器空闲超时时，请检查该入口的 HTTP/2 空闲超时设置。
+
 ```bash
 tar -xzf starrocksreader.tar.gz -C "$DATAX_HOME/plugin/reader"
 python "$DATAX_HOME/bin/datax.py" job.json
@@ -19,9 +23,9 @@ JDK 8 可直接运行。在支持较新 JDK 的 DataX 启动环境中，JDK 9 �
 
 | 参数 | 含义 |
 | --- | --- |
-| `flightUri` | 必填，格式为 `grpc+tcp://host:port` 或 `grpc+tls://host:port`。TCP 使用明文传输，TLS 需要服务端已启用 TLS 且证书受客户端信任。 |
+| `flightUri` | 必填，格式为 `grpc+tcp://host:port` 或 `grpc+tls://host:port`。TCP 使用明文传输。TLS 入口需要提供客户端信任且与主机名匹配的证书。 |
 | `username`、`password` | StarRocks 用户和密码。用户名必填，密码默认空字符串。 |
-| `querySql` | 必填，非空 SQL 字符串数组。使用有读取权限的账户，在 SQL 中明确指定库、表、列和过滤条件。 |
+| `querySql` | 必填，非空 SQL 字符串数组。使用有读取权限的账户，在 SQL 中明确指定库、表、列和过滤条件。跨 catalog 查询可以使用 `catalog.db.table`。需要语句级变量时，可在 SELECT 后加 `/*+ SET_VAR(...) */` 提示。 |
 | `maxMemoryBytes` | 单个 task 的 Arrow allocator 内存上限，默认 268435456 字节（256 MiB）。并行 task 各有自己的上限，JVM 堆和网络缓冲另计。 |
 
 每条 SQL 对应一个 task，按顺序消费该查询返回的各个 endpoint。单条 SQL 配置多个 channel 仍只生成一个 task。要并行扫描同一张表，可配置多条范围互斥且覆盖所需数据的 SQL，并提高 `job.setting.speed.channel`。每条 SQL 独立执行，并发更新时各查询可能读到不同版本。多 task 之间没有全局行序保证。
@@ -33,7 +37,13 @@ JDK 8 可直接运行。在支持较新 JDK 的 DataX 启动环境中，JDK 9 �
 | Boolean、带符号整数 | BoolColumn、LongColumn |
 | Float、Double、Decimal128/256 | DoubleColumn。十进制定点数通过 BigDecimal 转换，保留原始精度和 scale。以 Decimal 编码的 LARGEINT 同样按定点数处理。 |
 | Utf8、Binary | StringColumn、BytesColumn。JSON 文本保持原值。 |
-| Date32、Timestamp（微秒） | StringColumn，使用 SQL 日期或日期时间文本，保留微秒。 |
+| Date32、Timestamp（微秒） | StringColumn，使用 SQL 日期或日期时间文本，保留微秒。支持无时区和 UTC 的微秒时间戳。 |
 | Null | 空值。支持类型中的空值保留为对应 DataX 类型的 null。 |
+
+需要保留微秒的 writer 应读取 `asString()` 并将文本按目标端精度写入。调用 `asDate()` 的 writer 会按 DataX 的 `common.column.datetimeFormat` 和 `timeZone` 解析文本。默认格式只到秒，返回的 Java Date 最多保留毫秒。
+
+部分 StarRocks 版本通过 Flight 将 HLL、BITMAP、PERCENTILE 返回为 null 的 Binary 列，此时 reader 也输出 null 的 BytesColumn。需要统计结果时，可在查询中先计算基数或分位数。
+
+插件使用当前 DataX 安装中的 `datax-common`。如果旧版 `DoubleColumn.asDouble()` 无法解析正无穷 `Infinity`，可以通过 `asString()` 读取该值，或升级包含此修复的 DataX。
 
 映射取决于服务端返回的 Arrow schema。例如服务端以浮点秒数编码的 TIME 会输出 DoubleColumn。ARRAY、MAP、STRUCT 等嵌套向量需要先在 SQL 中转成标量或 JSON 文本。对不支持的向量类型，reader 会报告列名和类型并使任务失败。

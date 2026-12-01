@@ -20,7 +20,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.URI;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -34,7 +33,8 @@ final class FlightQuery {
     static void read(Location location, String username, String password, String sql,
                      long maxMemoryBytes, RecordSender sender) throws Exception {
         try (BufferAllocator allocator = new RootAllocator(maxMemoryBytes);
-             FlightClient coordinator = FlightClient.builder(allocator, location).build()) {
+             ClientResource connection = new ClientResource(allocator, location)) {
+            FlightClient coordinator = connection.client;
             CredentialCallOption token = coordinator.authenticateBasicToken(username, password)
                     .orElseThrow(() -> new IllegalStateException("Flight server did not return a bearer token"));
             try {
@@ -51,14 +51,13 @@ final class FlightQuery {
     private static void readEndpoint(FlightEndpoint endpoint, Location coordinatorLocation,
                                      FlightClient coordinator, CredentialCallOption token,
                                      BufferAllocator allocator, RecordSender sender) throws Exception {
-        List<Location> locations = new ArrayList<>(endpoint.getLocations());
-        if (locations.isEmpty()) {
-            locations.add(coordinatorLocation);
-        }
+        List<Location> advertised = endpoint.getLocations();
         boolean triedCoordinator = false;
-        FlightRuntimeException previousFailure = null;
-        for (int i = 0; i < locations.size(); i++) {
-            Location location = locations.get(i);
+        FlightRuntimeException firstFailure = null;
+        for (int i = 0; i <= advertised.size(); i++) {
+            // Behind a proxy the advertised workers can be private or use an incompatible transport.
+            boolean fallback = i == advertised.size();
+            Location location = fallback ? coordinatorLocation : advertised.get(i);
             if (!canReadLocation(coordinatorLocation, location)) {
                 continue;
             }
@@ -69,9 +68,9 @@ final class FlightQuery {
             triedCoordinator |= reuse;
             boolean startedOutput = false;
             // Other authorities receive the query ticket only. StarRocks BE resolves it to the result fragment.
-            try (FlightClient worker = reuse ? null : FlightClient.builder(allocator, location).build();
+            try (ClientResource worker = reuse ? null : new ClientResource(allocator, location);
                  FlightStream stream = reuse ? coordinator.getStream(endpoint.getTicket(), token)
-                         : worker.getStream(endpoint.getTicket())) {
+                         : worker.client.getStream(endpoint.getTicket())) {
                 // getRoot() can block forever when a producer completes without sending a schema.
                 boolean hasBatch = stream.next();
                 while (hasBatch && !stream.hasRoot()) {
@@ -91,27 +90,24 @@ final class FlightQuery {
                 }
                 return;
             } catch (FlightRuntimeException e) {
-                if (previousFailure != null) {
-                    e.addSuppressed(previousFailure);
-                }
                 // After any row reaches DataX, another replica could replay the same rows.
-                if (startedOutput) {
-                    throw e;
-                }
                 FlightStatusCode code = e.status().code();
-                if (!reuse && code == FlightStatusCode.UNAUTHENTICATED) {
-                    // An FE/proxy may advertise an alias. Only the originally configured FE gets its token.
-                    if (!triedCoordinator && !locations.contains(coordinatorLocation)) {
-                        locations.add(coordinatorLocation);
+                boolean retryable = code == FlightStatusCode.UNAVAILABLE || (!reuse && code == FlightStatusCode.UNAUTHENTICATED);
+                if (startedOutput || (!fallback && !retryable)) {
+                    if (firstFailure != null) {
+                        e.addSuppressed(firstFailure);
                     }
-                } else if (code != FlightStatusCode.UNAVAILABLE) {
                     throw e;
                 }
-                previousFailure = e;
+                if (firstFailure == null) {
+                    firstFailure = e;
+                } else {
+                    firstFailure.addSuppressed(e);
+                }
             }
         }
-        if (previousFailure != null) {
-            throw previousFailure;
+        if (firstFailure != null) {
+            throw firstFailure;
         }
         throw new IllegalArgumentException("Flight endpoint has no supported location with compatible transport security");
     }
@@ -138,6 +134,37 @@ final class FlightQuery {
                     && (LocationSchemes.GRPC_INSECURE.equals(scheme) || LocationSchemes.GRPC.equals(scheme)));
     }
 
+    static final class ClientResource implements AutoCloseable {
+        private final FlightClient client;
+
+        ClientResource(BufferAllocator allocator, Location location) {
+            client = FlightClient.builder(allocator, location).build();
+        }
+
+        @Override
+        public void close() throws InterruptedException {
+            InterruptedException interrupted = null;
+            try {
+                while (true) {
+                    try {
+                        client.close();
+                        break;
+                    } catch (InterruptedException e) {
+                        // Arrow 15 stops before releasing its child allocator when channel shutdown is interrupted.
+                        interrupted = e;
+                    }
+                }
+            } finally {
+                if (interrupted != null) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (interrupted != null) {
+                throw interrupted;
+            }
+        }
+    }
+
     private static void closeSession(FlightClient client, CredentialCallOption token) {
         try {
             // Arrow 15 predates the convenience method. CloseSessionRequest serializes to zero bytes.
@@ -148,6 +175,8 @@ final class FlightQuery {
             if (code != FlightStatusCode.UNIMPLEMENTED && code != FlightStatusCode.INVALID_ARGUMENT) {
                 LOG.warn("Could not close StarRocks Flight session ({}).", code);
             }
+        } catch (RuntimeException e) {
+            LOG.warn("Could not close StarRocks Flight session.", e);
         }
     }
 }

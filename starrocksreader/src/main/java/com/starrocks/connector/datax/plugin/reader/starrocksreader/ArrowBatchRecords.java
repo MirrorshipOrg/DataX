@@ -20,6 +20,7 @@ import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.types.pojo.ArrowType;
 
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
@@ -104,6 +105,11 @@ final class ArrowBatchRecords {
                 return row -> new StringColumn(dates.isNull(row) ? null : LocalDate.ofEpochDay(dates.get(row)).toString());
             case TIMESTAMPMICRO:
             case TIMESTAMPMICROTZ:
+                String timezone = ((ArrowType.Timestamp) vector.getField().getType()).getTimezone();
+                if (timezone != null && !timezone.isEmpty() && !"UTC".equals(timezone)) {
+                    throw new IllegalArgumentException("Unsupported timestamp timezone '" + timezone
+                            + "' for column '" + vector.getName() + "'. Return a UTC or timezone-free timestamp.");
+                }
                 TimeStampVector times = (TimeStampVector) vector;
                 return row -> new StringColumn(times.isNull(row) ? null : formatDateTime(times.get(row)));
             default:

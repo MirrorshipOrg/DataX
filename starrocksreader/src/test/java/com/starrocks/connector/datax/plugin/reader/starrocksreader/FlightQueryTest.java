@@ -101,9 +101,73 @@ public class FlightQueryTest {
                 coordinator.unavailableTicket = 1;
                 FlightRuntimeException failure = assertThrows(FlightRuntimeException.class,
                         () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender));
-                assertEquals(FlightStatusCode.UNAVAILABLE, failure.status().code());
-                FlightRuntimeException aliasFailure = (FlightRuntimeException) failure.getSuppressed()[0];
-                assertEquals(FlightStatusCode.UNAUTHENTICATED, aliasFailure.status().code());
+                assertEquals(FlightStatusCode.UNAUTHENTICATED, failure.status().code());
+                assertTrue(Arrays.stream(failure.getSuppressed()).anyMatch(error ->
+                        error instanceof FlightRuntimeException
+                                && ((FlightRuntimeException) error).status().code() == FlightStatusCode.UNAVAILABLE));
+                assertEquals(2, sender.records.size());
+
+                coordinator.unavailableTicket = -1;
+                coordinator.failAfterFirstRow = new CountDownLatch(1);
+                ArrowBatchRecordsTest.CapturingSender partial = signalFirstRow(coordinator.failAfterFirstRow);
+                FlightRuntimeException partialFailure = assertThrows(FlightRuntimeException.class,
+                        () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, partial));
+                assertEquals(1, partial.records.size());
+                assertEquals(FlightStatusCode.UNAVAILABLE, partialFailure.status().code());
+                assertTrue(Arrays.stream(partialFailure.getSuppressed()).anyMatch(error ->
+                        error instanceof FlightRuntimeException
+                                && ((FlightRuntimeException) error).status().code() == FlightStatusCode.UNAUTHENTICATED));
+                assertEquals(Arrays.asList(1, 1, 1), coordinator.streams);
+                assertEquals(Arrays.asList(SQL, SQL, SQL), coordinator.statements);
+            }
+        }
+    }
+
+    @Test
+    public void triesAllAdvertisedReplicasBeforeCoordinatorFallback() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer coordinator = new Producer(allocator);
+            Producer healthy = new Producer(allocator);
+            List<String> unreachableCredentials = new CopyOnWriteArrayList<>();
+            try (FlightServer fe = start(coordinator, feAuth());
+                 FlightServer unavailable = start(new Producer(allocator), headers -> {
+                     unreachableCredentials.add(headers.get("authorization"));
+                     throw CallStatus.UNAVAILABLE.withDescription("Worker transport unavailable").toRuntimeException();
+                 });
+                 FlightServer be = start(healthy, CallHeaderAuthenticator.NO_OP)) {
+                coordinator.endpoints = Arrays.asList(endpoint(1, unavailable.getLocation(), be.getLocation()),
+                        endpoint(2, unavailable.getLocation()));
+                ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
+                FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender);
+
+                assertEquals(Collections.singletonList(SQL), coordinator.statements);
+                assertEquals(Arrays.asList(null, null), unreachableCredentials);
+                assertEquals(Collections.singletonList(1), healthy.streams);
+                assertEquals(Collections.singletonList(2), coordinator.streams);
+                assertEquals(Arrays.asList(10L, 11L, 20L, 21L),
+                        sender.records.stream().map(r -> r.getColumn(0).asLong()).collect(Collectors.toList()));
+            }
+        }
+    }
+
+    @Test
+    public void fetchesFilteredEndpointsOnlyViaConfiguredCoordinator() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer coordinator = new Producer(allocator);
+            Producer worker = new Producer(allocator);
+            try (FlightServer fe = start(coordinator, feAuth());
+                 FlightServer be = start(worker, CallHeaderAuthenticator.NO_OP)) {
+                Location unsupported = new Location("https://127.0.0.1:" + be.getPort());
+                assertFalse(FlightQuery.canReadLocation(fe.getLocation(), unsupported));
+                assertFalse(FlightQuery.canReadLocation(Location.forGrpcTls("127.0.0.1", fe.getPort()),
+                        be.getLocation()));
+                coordinator.endpoints = Collections.singletonList(endpoint(1, unsupported));
+                ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
+                FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender);
+
+                assertTrue(worker.streams.isEmpty());
+                assertEquals(Collections.singletonList(SQL), coordinator.statements);
+                assertEquals(Collections.singletonList(1), coordinator.streams);
                 assertEquals(2, sender.records.size());
             }
         }
@@ -138,22 +202,18 @@ public class FlightQueryTest {
             Producer replica = new Producer(allocator);
             try (FlightServer fe = start(coordinator, feAuth());
                  FlightServer be = start(replica, CallHeaderAuthenticator.NO_OP)) {
-                coordinator.endpoints = Collections.singletonList(endpoint(1, fe.getLocation(), be.getLocation()));
+                coordinator.endpoints = Collections.singletonList(endpoint(1, be.getLocation()));
                 CountDownLatch firstRow = new CountDownLatch(1);
-                coordinator.failAfterFirstRow = firstRow;
-                ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender() {
-                    @Override
-                    public void sendToWriter(Record record) {
-                        super.sendToWriter(record);
-                        firstRow.countDown();
-                    }
-                };
+                replica.failAfterFirstRow = firstRow;
+                ArrowBatchRecordsTest.CapturingSender sender = signalFirstRow(firstRow);
 
                 FlightRuntimeException failure = assertThrows(FlightRuntimeException.class,
                         () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender));
                 assertEquals(FlightStatusCode.UNAVAILABLE, failure.status().code());
                 assertEquals(1, sender.records.size());
-                assertTrue(replica.streams.isEmpty());
+                assertEquals(Collections.singletonList(1), replica.streams);
+                assertTrue(coordinator.streams.isEmpty());
+                assertEquals(Collections.singletonList(SQL), coordinator.statements);
                 assertEquals(Collections.singletonList("reader"), coordinator.closedSessions);
             }
         }
@@ -185,6 +245,16 @@ public class FlightQueryTest {
 
     private static FlightServer start(Producer producer, CallHeaderAuthenticator auth) throws Exception {
         return FlightServer.builder(producer.allocator, LOOPBACK, producer).headerAuthenticator(auth).build().start();
+    }
+
+    private static ArrowBatchRecordsTest.CapturingSender signalFirstRow(CountDownLatch firstRow) {
+        return new ArrowBatchRecordsTest.CapturingSender() {
+            @Override
+            public void sendToWriter(Record record) {
+                super.sendToWriter(record);
+                firstRow.countDown();
+            }
+        };
     }
 
     private static CallHeaderAuthenticator feAuth() {

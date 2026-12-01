@@ -12,6 +12,7 @@ import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.NullVector;
 import org.apache.arrow.vector.SmallIntVector;
 import org.apache.arrow.vector.TimeStampMicroTZVector;
 import org.apache.arrow.vector.TinyIntVector;
@@ -25,6 +26,7 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.junit.Test;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -52,7 +54,7 @@ public class ArrowBatchRecordsTest {
             VarCharVector utf8 = new VarCharVector("str", allocator);
             VarBinaryVector binary = new VarBinaryVector("bin", allocator);
             try (VectorSchemaRoot batch = VectorSchemaRoot.of(bool, tiny, small, integer, big, single, seconds,
-                    utf8, binary)) {
+                    utf8, binary, new NullVector("nothing"))) {
                 batch.allocateNew();
                 bool.setSafe(0, 1);
                 tiny.setSafe(0, -128);
@@ -69,7 +71,7 @@ public class ArrowBatchRecordsTest {
         }
         assertEquals(2, sender.records.size());
         Record row = sender.records.get(0);
-        assertEquals(9, row.getColumnNumber());
+        assertEquals(10, row.getColumnNumber());
         assertEquals(Boolean.TRUE, row.getColumn(0).asBoolean());
         assertEquals(-128L, row.getColumn(1).asLong().longValue());
         assertEquals(-32768L, row.getColumn(2).asLong().longValue());
@@ -79,6 +81,8 @@ public class ArrowBatchRecordsTest {
         assertEquals(-14400.125, row.getColumn(6).asDouble(), 0);
         assertEquals("数据库", row.getColumn(7).asString());
         assertArrayEquals(payload, row.getColumn(8).asBytes());
+        assertEquals(Column.Type.STRING, row.getColumn(9).getType());
+        assertNull(row.getColumn(9).getRawData());
         Record nulls = sender.records.get(1);
         assertEquals(row.getColumnNumber(), nulls.getColumnNumber());
         for (int i = 0; i < nulls.getColumnNumber(); i++) {
@@ -120,6 +124,62 @@ public class ArrowBatchRecordsTest {
         assertEquals("1970-01-01 00:00:00", sender.records.get(1).getColumn(4).asString());
         for (int i = 0; i < row.getColumnNumber(); i++) {
             assertNull(sender.records.get(2).getColumn(i).getRawData());
+        }
+    }
+
+    @Test
+    public void readsSigned128BitBoundaryPayloads() {
+        BigInteger min = BigInteger.ONE.shiftLeft(127).negate();
+        BigInteger max = BigInteger.ONE.shiftLeft(127).subtract(BigInteger.ONE);
+        CapturingSender sender = new CapturingSender();
+        try (RootAllocator allocator = new RootAllocator();
+             VectorSchemaRoot batch = VectorSchemaRoot.of(new DecimalVector("largeint", allocator, 38, 0))) {
+            batch.allocateNew();
+            DecimalVector values = (DecimalVector) batch.getVector(0);
+            // StarRocks writes the 16-byte integer payload under a Decimal128(38, 0) schema.
+            values.setBigEndianSafe(0, min.toByteArray());
+            values.setBigEndianSafe(1, max.toByteArray());
+            batch.setRowCount(2);
+            new ArrowBatchRecords(batch).send(sender);
+        }
+        assertEquals(min, sender.records.get(0).getColumn(0).asBigInteger());
+        assertEquals(max, sender.records.get(1).getColumn(0).asBigInteger());
+    }
+
+    @Test
+    public void preservesNonFiniteFloatValues() {
+        CapturingSender sender = new CapturingSender();
+        double[] expected = {Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY};
+        try (RootAllocator allocator = new RootAllocator()) {
+            Float4Vector singles = new Float4Vector("float", allocator);
+            Float8Vector doubles = new Float8Vector("double", allocator);
+            try (VectorSchemaRoot batch = VectorSchemaRoot.of(singles, doubles)) {
+                batch.allocateNew();
+                for (int i = 0; i < expected.length; i++) {
+                    singles.setSafe(i, (float) expected[i]);
+                    doubles.setSafe(i, expected[i]);
+                }
+                batch.setRowCount(expected.length);
+                new ArrowBatchRecords(batch).send(sender);
+            }
+        }
+        for (int i = 0; i < expected.length; i++) {
+            for (int column = 0; column < 2; column++) {
+                Column value = sender.records.get(i).getColumn(column);
+                assertEquals(Double.toString(expected[i]), value.asString());
+                assertEquals(expected[i], value.asDouble(), 0);
+            }
+        }
+    }
+
+    @Test
+    public void rejectsUnexpectedDatetimeTimezoneAtSchemaBinding() {
+        try (RootAllocator allocator = new RootAllocator();
+             VectorSchemaRoot batch = VectorSchemaRoot.of(new TimeStampMicroTZVector("dt", allocator, "Asia/Shanghai"))) {
+            IllegalArgumentException failure = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                    () -> new ArrowBatchRecords(batch));
+            assertTrue(failure.getMessage(), failure.getMessage().contains("dt"));
+            assertTrue(failure.getMessage(), failure.getMessage().contains("Asia/Shanghai"));
         }
     }
 
