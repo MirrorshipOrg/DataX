@@ -1,0 +1,39 @@
+# StarRocks Arrow Flight SQL Reader
+
+`starrocksreader` 在 StarRocks 执行查询，按 Arrow 批次取数，再按 SELECT 列顺序逐行发送 DataX Record。可以与标准 DataX writer 搭配使用。
+
+## 安装和运行
+
+1. 使用支持 Arrow Flight SQL 的 StarRocks（3.5.1 起），在 FE、BE/CN 上开启相应服务。作业连接 FE 的 `arrow_flight_port`。直连模式下，DataX 主机也需要能访问 FE 返回的 BE/CN 地址和 Flight 端口。启用 FE 代理时，使用集群对外公布的 Flight 地址。[StarRocks 配置说明](https://docs.starrocks.io/docs/unloading/arrow_flight/)
+2. 在本仓库运行 `./build.sh starrocksreader`。将生成的 `starrocksreader.tar.gz` 解压到 DataX 安装目录的 `plugin/reader/` 下。阿里上游的 JDBC reader 也使用 `starrocksreader` 这个名字，部署时请选择独立的 DataX 安装目录，或先移走旧插件目录，避免混用两个实现的 JAR。
+3. 复制 [job.json](job.json)，按实际集群修改连接地址、账号、密码和查询。示例用 `streamwriter` 打印结果。
+
+```bash
+tar -xzf starrocksreader.tar.gz -C "$DATAX_HOME/plugin/reader"
+python "$DATAX_HOME/bin/datax.py" job.json
+```
+
+JDK 8 可直接运行。在支持较新 JDK 的 DataX 启动环境中，JDK 9 及以上需向 JVM 传入 `--add-opens=java.base/java.nio=ALL-UNNAMED`，供 Arrow 访问堆外内存。运行作业时请将 gRPC 的日志级别保持在 INFO 或以上。DEBUG 帧日志会打印认证头和数据载荷。
+
+## Reader 参数
+
+| 参数 | 含义 |
+| --- | --- |
+| `flightUri` | 必填，格式为 `grpc+tcp://host:port` 或 `grpc+tls://host:port`。TCP 使用明文传输，TLS 需要服务端已启用 TLS 且证书受客户端信任。 |
+| `username`、`password` | StarRocks 用户和密码。用户名必填，密码默认空字符串。 |
+| `querySql` | 必填，非空 SQL 字符串数组。使用有读取权限的账户，在 SQL 中明确指定库、表、列和过滤条件。 |
+| `maxMemoryBytes` | 单个 task 的 Arrow allocator 内存上限，默认 268435456 字节（256 MiB）。并行 task 各有自己的上限，JVM 堆和网络缓冲另计。 |
+
+每条 SQL 对应一个 task，按顺序消费该查询返回的各个 endpoint。单条 SQL 配置多个 channel 仍只生成一个 task。要并行扫描同一张表，可配置多条范围互斥且覆盖所需数据的 SQL，并提高 `job.setting.speed.channel`。每条 SQL 独立执行，并发更新时各查询可能读到不同版本。多 task 之间没有全局行序保证。
+
+## 类型转换
+
+| StarRocks 返回的 Arrow 类型 | DataX 列 |
+| --- | --- |
+| Boolean、带符号整数 | BoolColumn、LongColumn |
+| Float、Double、Decimal128/256 | DoubleColumn。十进制定点数通过 BigDecimal 转换，保留原始精度和 scale。以 Decimal 编码的 LARGEINT 同样按定点数处理。 |
+| Utf8、Binary | StringColumn、BytesColumn。JSON 文本保持原值。 |
+| Date32、Timestamp（微秒） | StringColumn，使用 SQL 日期或日期时间文本，保留微秒。 |
+| Null | 空值。支持类型中的空值保留为对应 DataX 类型的 null。 |
+
+映射取决于服务端返回的 Arrow schema。例如服务端以浮点秒数编码的 TIME 会输出 DoubleColumn。ARRAY、MAP、STRUCT 等嵌套向量需要先在 SQL 中转成标量或 JSON 文本。对不支持的向量类型，reader 会报告列名和类型并使任务失败。

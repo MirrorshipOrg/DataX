@@ -1,0 +1,271 @@
+package com.starrocks.connector.datax.plugin.reader.starrocksreader;
+
+import com.alibaba.datax.common.element.Record;
+import com.google.protobuf.Any;
+import com.google.protobuf.ByteString;
+import org.apache.arrow.flight.Action;
+import org.apache.arrow.flight.CallStatus;
+import org.apache.arrow.flight.FlightDescriptor;
+import org.apache.arrow.flight.FlightEndpoint;
+import org.apache.arrow.flight.FlightInfo;
+import org.apache.arrow.flight.FlightRuntimeException;
+import org.apache.arrow.flight.FlightServer;
+import org.apache.arrow.flight.FlightStatusCode;
+import org.apache.arrow.flight.Location;
+import org.apache.arrow.flight.Result;
+import org.apache.arrow.flight.Ticket;
+import org.apache.arrow.flight.auth2.BasicCallHeaderAuthenticator;
+import org.apache.arrow.flight.auth2.CallHeaderAuthenticator;
+import org.apache.arrow.flight.auth2.GeneratedBearerTokenAuthenticator;
+import org.apache.arrow.flight.sql.NoOpFlightSqlProducer;
+import org.apache.arrow.flight.sql.impl.FlightSql;
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.junit.Test;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+public class FlightQueryTest {
+    private static final Location LOOPBACK = Location.forGrpcInsecure("127.0.0.1", 0);
+    private static final long MEMORY = 16L << 20;
+    private static final String SQL = "SELECT id FROM db.table1";
+    private static final Schema SCHEMA = new Schema(Collections.singletonList(
+            Field.nullable("id", new ArrowType.Int(32, true))));
+
+    @Test
+    public void readsAllEndpointsAndBatchesWithoutDuplicatingReplicas() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer coordinator = new Producer(allocator);
+            Producer worker = new Producer(allocator);
+            try (FlightServer fe = start(coordinator, feAuth());
+                 FlightServer be = start(worker, headers -> {
+                     if (headers.get("authorization") != null) {
+                         throw CallStatus.UNAUTHORIZED.withDescription("Unexpected FE credential").toRuntimeException();
+                     }
+                     return () -> "worker";
+                 })) {
+                coordinator.endpoints = Arrays.asList(
+                        endpoint(1), endpoint(2, new Location("arrow-flight-reuse-connection://?")),
+                        endpoint(3, be.getLocation(), fe.getLocation()),
+                        endpoint(4, new Location("grpc://127.0.0.1:" + fe.getPort()), be.getLocation()));
+                coordinator.unavailableTicket = 4;
+                ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
+                FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender);
+
+                assertEquals(Collections.singletonList(SQL), coordinator.statements);
+                assertEquals(Arrays.asList(1, 2, 4), coordinator.streams);
+                assertEquals(Arrays.asList(3, 4), worker.streams);
+                assertEquals(Arrays.asList(10L, 11L, 20L, 21L, 30L, 31L, 40L, 41L),
+                        sender.records.stream().map(r -> r.getColumn(0).asLong()).collect(Collectors.toList()));
+                assertEquals(Collections.singletonList("reader"), coordinator.closedSessions);
+            }
+        }
+    }
+
+    @Test
+    public void fetchesAliasTicketViaConfiguredFeWithoutSharingCredentials() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer coordinator = new Producer(allocator);
+            Producer alias = new Producer(allocator);
+            List<String> aliasAuthorization = new CopyOnWriteArrayList<>();
+            try (FlightServer fe = start(coordinator, feAuth());
+                 FlightServer other = start(alias, headers -> {
+                     aliasAuthorization.add(headers.get("authorization"));
+                     throw CallStatus.UNAUTHENTICATED.toRuntimeException();
+                 })) {
+                coordinator.endpoints = Collections.singletonList(endpoint(1, other.getLocation()));
+                ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
+                FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender);
+
+                assertEquals(Collections.singletonList(null), aliasAuthorization);
+                assertEquals(Collections.singletonList(SQL), coordinator.statements);
+                assertEquals(Collections.singletonList(1), coordinator.streams);
+                assertEquals(2, sender.records.size());
+
+                coordinator.unavailableTicket = 1;
+                FlightRuntimeException failure = assertThrows(FlightRuntimeException.class,
+                        () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender));
+                assertEquals(FlightStatusCode.UNAVAILABLE, failure.status().code());
+                FlightRuntimeException aliasFailure = (FlightRuntimeException) failure.getSuppressed()[0];
+                assertEquals(FlightStatusCode.UNAUTHENTICATED, aliasFailure.status().code());
+                assertEquals(2, sender.records.size());
+            }
+        }
+    }
+
+    @Test
+    public void validatesTheSchemaWhenTheStreamContainsNoBatches() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer producer = new Producer(allocator);
+            producer.schemaOnly = true;
+            try (FlightServer fe = start(producer, feAuth())) {
+                producer.endpoints = Collections.singletonList(endpoint(1));
+                ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
+                FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender);
+                assertTrue(sender.records.isEmpty());
+
+                producer.schema = new Schema(Collections.singletonList(Field.nullable("items", ArrowType.Struct.INSTANCE)));
+                IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                        () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender));
+                assertTrue(failure.getMessage(), failure.getMessage().contains("items"));
+                assertTrue(failure.getMessage(), failure.getMessage().contains("CAST"));
+                assertTrue(sender.records.isEmpty());
+                assertEquals(2, producer.closedSessions.size());
+            }
+        }
+    }
+
+    @Test
+    public void interruptedStreamFailsWithoutReplayingRows() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer coordinator = new Producer(allocator);
+            Producer replica = new Producer(allocator);
+            try (FlightServer fe = start(coordinator, feAuth());
+                 FlightServer be = start(replica, CallHeaderAuthenticator.NO_OP)) {
+                coordinator.endpoints = Collections.singletonList(endpoint(1, fe.getLocation(), be.getLocation()));
+                CountDownLatch firstRow = new CountDownLatch(1);
+                coordinator.failAfterFirstRow = firstRow;
+                ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender() {
+                    @Override
+                    public void sendToWriter(Record record) {
+                        super.sendToWriter(record);
+                        firstRow.countDown();
+                    }
+                };
+
+                FlightRuntimeException failure = assertThrows(FlightRuntimeException.class,
+                        () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender));
+                assertEquals(FlightStatusCode.UNAVAILABLE, failure.status().code());
+                assertEquals(1, sender.records.size());
+                assertTrue(replica.streams.isEmpty());
+                assertEquals(Collections.singletonList("reader"), coordinator.closedSessions);
+            }
+        }
+    }
+
+    @Test
+    public void rejectsFailedAuthenticationBeforeSubmittingSql() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer producer = new Producer(allocator);
+            try (FlightServer fe = start(producer, feAuth())) {
+                FlightRuntimeException failure = assertThrows(FlightRuntimeException.class,
+                        () -> FlightQuery.read(fe.getLocation(), "reader", "wrong", SQL, MEMORY,
+                                new ArrowBatchRecordsTest.CapturingSender()));
+                assertEquals(FlightStatusCode.UNAUTHENTICATED, failure.status().code());
+                assertTrue(producer.statements.isEmpty());
+            }
+        }
+    }
+
+    @Test
+    public void rejectsTlsDowngradeAndUnsupportedLocations() throws Exception {
+        Location tls = Location.forGrpcTls("coordinator", 9408);
+        assertFalse(FlightQuery.canReadLocation(tls, Location.forGrpcInsecure("worker", 9409)));
+        assertFalse(FlightQuery.canReadLocation(tls, new Location("grpc://worker:9409")));
+        assertFalse(FlightQuery.canReadLocation(tls, new Location("https://worker:9409")));
+        assertTrue(FlightQuery.canReadLocation(tls, Location.forGrpcTls("worker", 9409)));
+        assertTrue(FlightQuery.canReadLocation(tls, new Location("arrow-flight-reuse-connection://?")));
+    }
+
+    private static FlightServer start(Producer producer, CallHeaderAuthenticator auth) throws Exception {
+        return FlightServer.builder(producer.allocator, LOOPBACK, producer).headerAuthenticator(auth).build().start();
+    }
+
+    private static CallHeaderAuthenticator feAuth() {
+        return new GeneratedBearerTokenAuthenticator(new BasicCallHeaderAuthenticator((username, password) -> {
+            if (!"reader".equals(username) || !"secret".equals(password)) {
+                throw CallStatus.UNAUTHENTICATED.toRuntimeException();
+            }
+            return () -> username;
+        }));
+    }
+
+    private static FlightEndpoint endpoint(int id, Location... locations) {
+        FlightSql.TicketStatementQuery ticket = FlightSql.TicketStatementQuery.newBuilder()
+                .setStatementHandle(ByteString.copyFrom(new byte[]{(byte) id})).build();
+        return new FlightEndpoint(new Ticket(Any.pack(ticket).toByteArray()), locations);
+    }
+
+    private static class Producer extends NoOpFlightSqlProducer {
+        final BufferAllocator allocator;
+        final List<String> statements = new CopyOnWriteArrayList<>();
+        final List<Integer> streams = new CopyOnWriteArrayList<>();
+        final List<String> closedSessions = new CopyOnWriteArrayList<>();
+        volatile List<FlightEndpoint> endpoints = Collections.emptyList();
+        volatile Schema schema = SCHEMA;
+        volatile boolean schemaOnly;
+        volatile int unavailableTicket = -1;
+        volatile CountDownLatch failAfterFirstRow;
+
+        Producer(BufferAllocator allocator) {
+            this.allocator = allocator;
+        }
+
+        @Override
+        public FlightInfo getFlightInfoStatement(FlightSql.CommandStatementQuery query, CallContext context,
+                                                FlightDescriptor descriptor) {
+            statements.add(query.getQuery());
+            return new FlightInfo(schema, descriptor, endpoints, -1, -1);
+        }
+
+        @Override
+        public void getStreamStatement(FlightSql.TicketStatementQuery ticket, CallContext context,
+                                       ServerStreamListener listener) {
+            int id = ticket.getStatementHandle().byteAt(0);
+            streams.add(id);
+            if (id == unavailableTicket) {
+                listener.error(CallStatus.UNAVAILABLE.toRuntimeException());
+                return;
+            }
+            try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+                listener.start(root);
+                if (schemaOnly) {
+                    listener.completed();
+                    return;
+                }
+                IntVector ids = (IntVector) root.getVector(0);
+                for (int batch = 0; batch < 2; batch++) {
+                    ids.allocateNew(1);
+                    ids.set(0, id * 10 + batch);
+                    root.setRowCount(1);
+                    listener.putNext();
+                    if (failAfterFirstRow != null) {
+                        boolean delivered = failAfterFirstRow.await(10, TimeUnit.SECONDS);
+                        listener.error((delivered ? CallStatus.UNAVAILABLE : CallStatus.INTERNAL).toRuntimeException());
+                        return;
+                    }
+                }
+                listener.completed();
+            } catch (Exception e) {
+                listener.error(e);
+            }
+        }
+
+        @Override
+        public void doAction(CallContext context, Action action, StreamListener<Result> listener) {
+            if ("CloseSession".equals(action.getType()) && action.getBody().length == 0) {
+                closedSessions.add(context.peerIdentity());
+                listener.onNext(new Result(new byte[0]));
+                listener.onCompleted();
+            } else {
+                super.doAction(context, action, listener);
+            }
+        }
+    }
+}

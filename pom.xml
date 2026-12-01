@@ -47,6 +47,7 @@
 
         <!-- reader -->
         <module>mysqlreader</module>
+        <module>starrocksreader</module>
         <module>drdsreader</module>
         <module>sqlserverreader</module>
         <module>postgresqlreader</module>
