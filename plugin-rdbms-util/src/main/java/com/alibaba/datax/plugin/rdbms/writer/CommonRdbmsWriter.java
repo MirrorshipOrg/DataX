@@ -39,9 +39,6 @@ public class CommonRdbmsWriter {
 
         public void init(Configuration originalConfig) {
             OriginalConfPretreatmentUtil.doPretreatment(originalConfig, this.dataBaseType);
-
-            LOG.debug("After job init(), originalConfig now is:[\n{}\n]",
-                    originalConfig.toJSON());
         }
 
         /*目前只支持MySQL Writer跟Oracle Writer;检查PreSQL跟PostSQL语法以及insert，delete权限*/
@@ -122,9 +119,6 @@ public class CommonRdbmsWriter {
                     DBUtil.closeDBResources(null, null, conn);
                 }
             }
-
-            LOG.debug("After job prepare(), originalConfig now is:[\n{}\n]",
-                    originalConfig.toJSON());
         }
 
         public List<Configuration> split(Configuration originalConfig,

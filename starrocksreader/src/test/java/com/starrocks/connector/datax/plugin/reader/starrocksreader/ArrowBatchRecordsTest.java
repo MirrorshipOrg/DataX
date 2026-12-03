@@ -29,6 +29,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -66,7 +67,7 @@ public class ArrowBatchRecordsTest {
                 utf8.setSafe(0, "数据库".getBytes(StandardCharsets.UTF_8));
                 binary.setSafe(0, payload);
                 batch.setRowCount(2);
-                new ArrowBatchRecords(batch).send(sender);
+                new ArrowBatchRecords(batch, ZoneOffset.UTC).send(sender);
             }
         }
         assertEquals(2, sender.records.size());
@@ -112,7 +113,7 @@ public class ArrowBatchRecordsTest {
                 time.setSafe(0, -1L);
                 time.setSafe(1, 0L);
                 batch.setRowCount(3);
-                new ArrowBatchRecords(batch).send(sender);
+                new ArrowBatchRecords(batch, ZoneOffset.UTC).send(sender);
             }
         }
         Record row = sender.records.get(0);
@@ -140,7 +141,7 @@ public class ArrowBatchRecordsTest {
             values.setBigEndianSafe(0, min.toByteArray());
             values.setBigEndianSafe(1, max.toByteArray());
             batch.setRowCount(2);
-            new ArrowBatchRecords(batch).send(sender);
+            new ArrowBatchRecords(batch, ZoneOffset.UTC).send(sender);
         }
         assertEquals(min, sender.records.get(0).getColumn(0).asBigInteger());
         assertEquals(max, sender.records.get(1).getColumn(0).asBigInteger());
@@ -160,7 +161,7 @@ public class ArrowBatchRecordsTest {
                     doubles.setSafe(i, expected[i]);
                 }
                 batch.setRowCount(expected.length);
-                new ArrowBatchRecords(batch).send(sender);
+                new ArrowBatchRecords(batch, ZoneOffset.UTC).send(sender);
             }
         }
         for (int i = 0; i < expected.length; i++) {
@@ -177,7 +178,7 @@ public class ArrowBatchRecordsTest {
         try (RootAllocator allocator = new RootAllocator();
              VectorSchemaRoot batch = VectorSchemaRoot.of(new TimeStampMicroTZVector("dt", allocator, "Asia/Shanghai"))) {
             IllegalArgumentException failure = org.junit.Assert.assertThrows(IllegalArgumentException.class,
-                    () -> new ArrowBatchRecords(batch));
+                    () -> new ArrowBatchRecords(batch, ZoneOffset.UTC));
             assertTrue(failure.getMessage(), failure.getMessage().contains("dt"));
             assertTrue(failure.getMessage(), failure.getMessage().contains("Asia/Shanghai"));
         }
@@ -190,7 +191,7 @@ public class ArrowBatchRecordsTest {
         try (RootAllocator allocator = new RootAllocator();
              VectorSchemaRoot batch = VectorSchemaRoot.of(new IntVector("category", indices, allocator))) {
             IllegalArgumentException failure = org.junit.Assert.assertThrows(IllegalArgumentException.class,
-                    () -> new ArrowBatchRecords(batch));
+                    () -> new ArrowBatchRecords(batch, ZoneOffset.UTC));
             assertTrue(failure.getMessage(), failure.getMessage().contains("category"));
             assertTrue(failure.getMessage(), failure.getMessage().contains("dictionary"));
         }
@@ -202,7 +203,7 @@ public class ArrowBatchRecordsTest {
         try (RootAllocator allocator = new RootAllocator();
              VectorSchemaRoot batch = VectorSchemaRoot.of(ListVector.empty("items", allocator))) {
             try {
-                new ArrowBatchRecords(batch).send(sender);
+                new ArrowBatchRecords(batch, ZoneOffset.UTC).send(sender);
                 fail("Expected unsupported Arrow type");
             } catch (IllegalArgumentException expected) {
                 assertTrue(expected.getMessage(), expected.getMessage().contains("items"));

@@ -28,12 +28,14 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.Test;
 
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
@@ -243,6 +245,93 @@ public class FlightQueryTest {
         assertTrue(FlightQuery.canReadLocation(tls, new Location("arrow-flight-reuse-connection://?")));
     }
 
+    @Test(timeout = 15000)
+    public void firstBatchTimeoutDoesNotReplaySingleUseOrExpiredTicket() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer coordinator = new Producer(allocator);
+            Producer worker = new Producer(allocator);
+            try (FlightServer fe = start(coordinator, feAuth()); FlightServer be = start(worker, CallHeaderAuthenticator.NO_OP)) {
+                for (Instant expiration : Arrays.asList(null, Instant.now().minusSeconds(1))) {
+                    worker.awaitingCancel = new CountDownLatch(1);
+                    coordinator.endpoints = Collections.singletonList(new FlightEndpoint(endpoint(1).getTicket(), expiration, be.getLocation()));
+                    ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
+                    TimeoutException timeout = assertThrows(TimeoutException.class,
+                            () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, 1, sender));
+                    assertTrue(timeout.getMessage().contains("firstBatchTimeoutSeconds=1"));
+                    assertTrue(worker.awaitingCancel.await(3, TimeUnit.SECONDS));
+                    assertTrue(sender.records.isEmpty());
+                }
+                assertTrue(coordinator.streams.isEmpty());
+                assertEquals(Arrays.asList(1, 1), worker.streams);
+                assertEquals(Arrays.asList(SQL, SQL), coordinator.statements);
+            }
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void replaysTimedOutTicketDuringValidityAndPreservesFallbackFailure() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer coordinator = new Producer(allocator);
+            Producer worker = new Producer(allocator);
+            try (FlightServer fe = start(coordinator, feAuth()); FlightServer be = start(worker, CallHeaderAuthenticator.NO_OP)) {
+                coordinator.endpoints = Collections.singletonList(new FlightEndpoint(endpoint(1).getTicket(),
+                        Instant.now().plusSeconds(60), be.getLocation()));
+                // A schema and an empty batch must not disarm the first-data timeout.
+                worker.schemaOnly = true;
+                worker.awaitingCancel = new CountDownLatch(1);
+                ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
+                FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, 1, sender);
+                assertTrue(worker.awaitingCancel.await(3, TimeUnit.SECONDS));
+                assertEquals(Arrays.asList(10L, 11L),
+                        sender.records.stream().map(r -> r.getColumn(0).asLong()).collect(Collectors.toList()));
+
+                coordinator.unavailableTicket = 1;
+                worker.awaitingCancel = new CountDownLatch(1);
+                TimeoutException failure = assertThrows(TimeoutException.class,
+                        () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, 1, sender));
+                assertTrue(Arrays.stream(failure.getSuppressed()).anyMatch(error ->
+                        error instanceof FlightRuntimeException && ((FlightRuntimeException) error).status().code() == FlightStatusCode.UNAVAILABLE));
+                assertEquals(2, sender.records.size());
+                assertEquals(Arrays.asList(1, 1), coordinator.streams);
+                assertEquals(Arrays.asList(SQL, SQL), coordinator.statements);
+            }
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void allowsLongStreamsAfterTheirFirstBatch() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer coordinator = new Producer(allocator);
+            try (FlightServer fe = start(coordinator, feAuth())) {
+                coordinator.endpoints = Collections.singletonList(endpoint(1));
+                coordinator.delaySecondBatch = true;
+                ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
+                FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, 1, sender);
+                assertEquals(2, sender.records.size());
+                assertEquals(Collections.singletonList(1), coordinator.streams);
+            }
+        }
+    }
+
+    @Test
+    public void upstreamCancellationIsNotAFirstBatchTimeout() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Producer coordinator = new Producer(allocator);
+            try (FlightServer fe = start(coordinator, feAuth());
+                 FlightServer be = start(new Producer(allocator), headers -> {
+                     throw CallStatus.CANCELLED.withDescription("Query cancelled").toRuntimeException();
+                 })) {
+                coordinator.endpoints = Collections.singletonList(new FlightEndpoint(endpoint(1).getTicket(),
+                        Instant.now().plusSeconds(60), be.getLocation()));
+                FlightRuntimeException failure = assertThrows(FlightRuntimeException.class,
+                        () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, 5,
+                                new ArrowBatchRecordsTest.CapturingSender()));
+                assertEquals(FlightStatusCode.CANCELLED, failure.status().code());
+                assertTrue(coordinator.streams.isEmpty());
+            }
+        }
+    }
+
     private static FlightServer start(Producer producer, CallHeaderAuthenticator auth) throws Exception {
         return FlightServer.builder(producer.allocator, LOOPBACK, producer).headerAuthenticator(auth).build().start();
     }
@@ -282,6 +371,8 @@ public class FlightQueryTest {
         volatile boolean schemaOnly;
         volatile int unavailableTicket = -1;
         volatile CountDownLatch failAfterFirstRow;
+        volatile CountDownLatch awaitingCancel;
+        volatile boolean delaySecondBatch;
 
         Producer(BufferAllocator allocator) {
             this.allocator = allocator;
@@ -304,6 +395,16 @@ public class FlightQueryTest {
                 return;
             }
             try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+                if (awaitingCancel != null) {
+                    listener.setOnCancelHandler(awaitingCancel::countDown);
+                    if (schemaOnly) {
+                        listener.start(root);
+                        root.allocateNew();
+                        root.setRowCount(0);
+                        listener.putNext();
+                    }
+                    return;
+                }
                 listener.start(root);
                 if (schemaOnly) {
                     listener.completed();
@@ -311,6 +412,9 @@ public class FlightQueryTest {
                 }
                 IntVector ids = (IntVector) root.getVector(0);
                 for (int batch = 0; batch < 2; batch++) {
+                    if (batch == 1 && delaySecondBatch) {
+                        Thread.sleep(1500);
+                    }
                     ids.allocateNew(1);
                     ids.set(0, id * 10 + batch);
                     root.setRowCount(1);

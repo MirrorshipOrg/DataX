@@ -24,6 +24,7 @@ public class StarRocksReaderTest {
     @Test
     public void assignsEachQueryOnceRegardlessOfChannelCount() {
         StarRocksReader.Job job = job();
+        job.getPluginJobConf().set("firstBatchTimeoutSeconds", 120);
         job.preCheck();
         job.init();
         List<Configuration> slices = job.split(8);
@@ -31,6 +32,7 @@ public class StarRocksReaderTest {
         assertEquals("SELECT 1", slices.get(0).getString("querySql"));
         assertEquals("SELECT 2", slices.get(1).getString("querySql"));
         assertEquals("reader", slices.get(0).getString("username"));
+        assertEquals(Long.valueOf(120), slices.get(0).getLong("firstBatchTimeoutSeconds"));
         assertEquals(2, job.getPluginJobConf().getList("querySql").size());
     }
 
@@ -51,5 +53,10 @@ public class StarRocksReaderTest {
         StarRocksReader.Job job = job();
         job.getPluginJobConf().set("maxMemoryBytes", 0);
         assertThrows(DataXException.class, job::init);
+        for (Object timeout : Arrays.asList(0, -1, 1.5, "invalid")) {
+            StarRocksReader.Job invalidTimeout = job();
+            invalidTimeout.getPluginJobConf().set("firstBatchTimeoutSeconds", timeout);
+            assertThrows(DataXException.class, invalidTimeout::preCheck);
+        }
     }
 }
