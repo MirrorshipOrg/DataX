@@ -1,5 +1,6 @@
 package com.alibaba.datax.plugin.writer.clickhousewriter;
 
+import com.alibaba.datax.common.util.JdbcTemporalBinder;
 import com.alibaba.datax.common.element.Column;
 import com.alibaba.datax.common.element.StringColumn;
 import com.alibaba.datax.common.exception.CommonErrorCode;
@@ -133,6 +134,9 @@ public class ClickhouseWriter extends Writer {
 										preparedStatement.setInt(columnIndex + 1, column.asBigInteger().intValue());
 									}
 								} else {
+									if (JdbcTemporalBinder.bind(preparedStatement, columnIndex + 1, Types.DATE, column)) {
+									    break;
+									}
 									java.sql.Date sqlDate = null;
 									try {
 										utilDate = column.asDate();
@@ -164,6 +168,9 @@ public class ClickhouseWriter extends Writer {
 								break;
 
 							case Types.TIMESTAMP:
+								if (JdbcTemporalBinder.bind(preparedStatement, columnIndex + 1, Types.TIMESTAMP, column)) {
+								    break;
+								}
 								Timestamp sqlTimestamp = null;
 								if (column instanceof StringColumn && column.asString() != null) {
 									String timeStampStr = column.asString();

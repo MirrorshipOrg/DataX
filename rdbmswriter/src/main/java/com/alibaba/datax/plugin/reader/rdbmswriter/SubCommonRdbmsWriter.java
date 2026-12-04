@@ -1,5 +1,6 @@
 package com.alibaba.datax.plugin.reader.rdbmswriter;
 
+import com.alibaba.datax.common.util.JdbcTemporalBinder;
 import com.alibaba.datax.common.element.Column;
 import com.alibaba.datax.common.exception.DataXException;
 import com.alibaba.datax.plugin.rdbms.util.DBUtil;
@@ -80,6 +81,9 @@ public class SubCommonRdbmsWriter extends CommonRdbmsWriter {
                     break;
 
                 case Types.DATE:
+                    if (JdbcTemporalBinder.bind(preparedStatement, columnIndex + 1, Types.DATE, column)) {
+                        break;
+                    }
                     java.sql.Date sqlDate = null;
                     utilDate = column.asDate();
                     if (null != utilDate) {
@@ -102,6 +106,9 @@ public class SubCommonRdbmsWriter extends CommonRdbmsWriter {
                     break;
 
                 case Types.TIMESTAMP:
+                    if (JdbcTemporalBinder.bind(preparedStatement, columnIndex + 1, Types.TIMESTAMP, column)) {
+                        break;
+                    }
                     java.sql.Timestamp sqlTimestamp = null;
                     utilDate = column.asDate();
                     if (null != utilDate) {

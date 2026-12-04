@@ -1,5 +1,6 @@
 package com.alibaba.datax.plugin.writer.adswriter.insert;
 
+import com.alibaba.datax.common.util.JdbcTemporalBinder;
 import com.alibaba.datax.common.element.Column;
 import com.alibaba.datax.common.element.Record;
 import com.alibaba.datax.common.exception.DataXException;
@@ -539,6 +540,9 @@ public class AdsInsertProxy implements AdsProxy {
                 break;
 
             case Types.DATE:
+                if (JdbcTemporalBinder.bind(statement, preparedPatamIndex + 1, Types.DATE, column)) {
+                    break;
+                }
                 java.sql.Date sqlDate = null;
                 try {
                     if ("".equals(column.getRawData())) {
@@ -577,6 +581,9 @@ public class AdsInsertProxy implements AdsProxy {
                 break;
 
             case Types.TIMESTAMP:
+                if (JdbcTemporalBinder.bind(statement, preparedPatamIndex + 1, Types.TIMESTAMP, column)) {
+                    break;
+                }
                 java.sql.Timestamp sqlTimestamp = null;
                 try {
                     if ("".equals(column.getRawData())) {

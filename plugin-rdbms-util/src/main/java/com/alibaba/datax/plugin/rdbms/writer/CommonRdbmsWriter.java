@@ -1,5 +1,6 @@
 package com.alibaba.datax.plugin.rdbms.writer;
 
+import com.alibaba.datax.common.util.JdbcTemporalBinder;
 import com.alibaba.datax.common.element.Column;
 import com.alibaba.datax.common.element.Record;
 import com.alibaba.datax.common.exception.DataXException;
@@ -39,9 +40,6 @@ public class CommonRdbmsWriter {
 
         public void init(Configuration originalConfig) {
             OriginalConfPretreatmentUtil.doPretreatment(originalConfig, this.dataBaseType);
-
-            LOG.debug("After job init(), originalConfig now is:[\n{}\n]",
-                    originalConfig.toJSON());
         }
 
         /*目前只支持MySQL Writer跟Oracle Writer;检查PreSQL跟PostSQL语法以及insert，delete权限*/
@@ -122,9 +120,6 @@ public class CommonRdbmsWriter {
                     DBUtil.closeDBResources(null, null, conn);
                 }
             }
-
-            LOG.debug("After job prepare(), originalConfig now is:[\n{}\n]",
-                    originalConfig.toJSON());
         }
 
         public List<Configuration> split(Configuration originalConfig,
@@ -459,6 +454,9 @@ public class CommonRdbmsWriter {
                             preparedStatement.setInt(columnIndex + 1, column.asBigInteger().intValue());
                         }
                     } else {
+                        if (JdbcTemporalBinder.bind(preparedStatement, columnIndex + 1, Types.DATE, column)) {
+                            break;
+                        }
                         java.sql.Date sqlDate = null;
                         try {
                             utilDate = column.asDate();
@@ -490,6 +488,9 @@ public class CommonRdbmsWriter {
                     break;
 
                 case Types.TIMESTAMP:
+                    if (JdbcTemporalBinder.bind(preparedStatement, columnIndex + 1, Types.TIMESTAMP, column)) {
+                        break;
+                    }
                     java.sql.Timestamp sqlTimestamp = null;
                     try {
                         utilDate = column.asDate();
