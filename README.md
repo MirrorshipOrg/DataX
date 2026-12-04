@@ -6,6 +6,8 @@ This fork of [DataX](https://github.com/alibaba/DataX) contains plugins for read
 
 Run `./build.sh starrocksreader` to generate `starrocksreader.tar.gz`. The reader streams Arrow Flight SQL batches from StarRocks and sends rows to any standard DataX writer. See the [installation and job example](starrocksreader/doc/starrocksreader.md).
 
+For JDBC calendar-date and historical timestamp binding, deploy the matching DataX common library and JDBC writer. The standalone reader archive contains only the reader and its runtime dependencies.
+
 ## Write to StarRocks
 
 1. Run `./build.sh` to gennerate the `starrockswriter.tar.gz`, then untar it into your own [DataX release](https://github.com/alibaba/DataX) directory(which will be `datax/plugin/writer/`).

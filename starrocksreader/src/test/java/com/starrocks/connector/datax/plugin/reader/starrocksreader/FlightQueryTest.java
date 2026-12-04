@@ -1,6 +1,8 @@
 package com.starrocks.connector.datax.plugin.reader.starrocksreader;
 
 import com.alibaba.datax.common.element.Record;
+import com.alibaba.datax.common.plugin.RecordSender;
+import com.alibaba.datax.common.util.Configuration;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import org.apache.arrow.flight.Action;
@@ -28,10 +30,16 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.Test;
 
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -65,7 +73,7 @@ public class FlightQueryTest {
                 coordinator.endpoints = Arrays.asList(
                         endpoint(1), endpoint(2, new Location("arrow-flight-reuse-connection://?")),
                         endpoint(3, be.getLocation(), fe.getLocation()),
-                        endpoint(4, new Location("grpc://127.0.0.1:" + fe.getPort()), be.getLocation()));
+                        replayable(4, new Location("grpc://127.0.0.1:" + fe.getPort()), be.getLocation()));
                 coordinator.unavailableTicket = 4;
                 ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
                 FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender);
@@ -81,7 +89,7 @@ public class FlightQueryTest {
     }
 
     @Test
-    public void fetchesAliasTicketViaConfiguredFeWithoutSharingCredentials() throws Exception {
+    public void fetchesReplayableAliasTicketViaConfiguredFeWithoutSharingCredentials() throws Exception {
         try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
             Producer coordinator = new Producer(allocator);
             Producer alias = new Producer(allocator);
@@ -91,7 +99,7 @@ public class FlightQueryTest {
                      aliasAuthorization.add(headers.get("authorization"));
                      throw CallStatus.UNAUTHENTICATED.toRuntimeException();
                  })) {
-                coordinator.endpoints = Collections.singletonList(endpoint(1, other.getLocation()));
+                coordinator.endpoints = Collections.singletonList(replayable(1, other.getLocation()));
                 ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
                 FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender);
 
@@ -130,24 +138,85 @@ public class FlightQueryTest {
         try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
             Producer coordinator = new Producer(allocator);
             Producer healthy = new Producer(allocator);
-            List<String> unreachableCredentials = new CopyOnWriteArrayList<>();
+            // Binding a client socket reserves a local TCP port without listening on it.
             try (FlightServer fe = start(coordinator, feAuth());
-                 FlightServer unavailable = start(new Producer(allocator), headers -> {
-                     unreachableCredentials.add(headers.get("authorization"));
-                     throw CallStatus.UNAVAILABLE.withDescription("Worker transport unavailable").toRuntimeException();
-                 });
+                 Socket unavailable = new Socket();
                  FlightServer be = start(healthy, CallHeaderAuthenticator.NO_OP)) {
-                coordinator.endpoints = Arrays.asList(endpoint(1, unavailable.getLocation(), be.getLocation()),
-                        endpoint(2, unavailable.getLocation()));
+                unavailable.bind(new InetSocketAddress("127.0.0.1", 0));
+                Location refused = Location.forGrpcInsecure("127.0.0.1", unavailable.getLocalPort());
+                coordinator.endpoints = Arrays.asList(endpoint(1, refused, be.getLocation()), endpoint(2, refused));
                 ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
                 FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender);
 
                 assertEquals(Collections.singletonList(SQL), coordinator.statements);
-                assertEquals(Arrays.asList(null, null), unreachableCredentials);
                 assertEquals(Collections.singletonList(1), healthy.streams);
                 assertEquals(Collections.singletonList(2), coordinator.streams);
                 assertEquals(Arrays.asList(10L, 11L, 20L, 21L),
                         sender.records.stream().map(r -> r.getColumn(0).asLong()).collect(Collectors.toList()));
+            }
+        }
+    }
+
+    @Test
+    public void neverReplaysConsumedSingleUseTicketsAfterRemoteFailures() throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(MEMORY)) {
+            Queue<Integer> rows = new ConcurrentLinkedQueue<>();
+            QueueProducer coordinator = new QueueProducer(allocator, rows);
+            QueueProducer worker = new QueueProducer(allocator, rows);
+            QueueProducer replica = new QueueProducer(allocator, rows);
+            try (FlightServer fe = start(coordinator, feAuth());
+                 FlightServer be = start(worker, CallHeaderAuthenticator.NO_OP);
+                 FlightServer alternative = start(replica, CallHeaderAuthenticator.NO_OP)) {
+                coordinator.endpoints = Collections.singletonList(endpoint(1, be.getLocation(), alternative.getLocation()));
+                for (CallStatus status : Arrays.asList(CallStatus.UNAVAILABLE, CallStatus.UNAUTHENTICATED)) {
+                    rows.clear();
+                    rows.addAll(Arrays.asList(10, 11));
+                    // An exception description sent over the wire is not evidence of a local connect failure.
+                    worker.afterDequeue = status.withDescription("Connection refused");
+                    ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
+                    FlightRuntimeException failure = assertThrows(FlightRuntimeException.class,
+                            () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, sender));
+                    assertEquals(status.code(), failure.status().code());
+                    assertEquals(Collections.singletonList(11), new ArrayList<>(rows));
+                    assertTrue(sender.records.isEmpty());
+                    assertTrue(coordinator.streams.isEmpty());
+                    assertTrue(replica.streams.isEmpty());
+                }
+                assertEquals(Arrays.asList(1, 1), worker.streams);
+                assertEquals(Arrays.asList(SQL, SQL), coordinator.statements);
+            }
+        }
+    }
+
+    private static class QueueProducer extends Producer {
+        private final Queue<Integer> rows;
+        private volatile CallStatus afterDequeue;
+
+        QueueProducer(BufferAllocator allocator, Queue<Integer> rows) {
+            super(allocator);
+            this.rows = rows;
+        }
+
+        @Override
+        public void getStreamStatement(FlightSql.TicketStatementQuery ticket, CallContext context,
+                                       ServerStreamListener listener) {
+            streams.add((int) ticket.getStatementHandle().byteAt(0));
+            Integer row = rows.poll();
+            if (afterDequeue != null) {
+                listener.error(afterDequeue.toRuntimeException());
+                return;
+            }
+            try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+                listener.start(root);
+                IntVector ids = (IntVector) root.getVector(0);
+                while (row != null) {
+                    ids.allocateNew(1);
+                    ids.set(0, row);
+                    root.setRowCount(1);
+                    listener.putNext();
+                    row = rows.poll();
+                }
+                listener.completed();
             }
         }
     }
@@ -204,7 +273,7 @@ public class FlightQueryTest {
             Producer replica = new Producer(allocator);
             try (FlightServer fe = start(coordinator, feAuth());
                  FlightServer be = start(replica, CallHeaderAuthenticator.NO_OP)) {
-                coordinator.endpoints = Collections.singletonList(endpoint(1, be.getLocation()));
+                coordinator.endpoints = Collections.singletonList(replayable(1, be.getLocation()));
                 CountDownLatch firstRow = new CountDownLatch(1);
                 replica.failAfterFirstRow = firstRow;
                 ArrowBatchRecordsTest.CapturingSender sender = signalFirstRow(firstRow);
@@ -256,7 +325,7 @@ public class FlightQueryTest {
                     coordinator.endpoints = Collections.singletonList(new FlightEndpoint(endpoint(1).getTicket(), expiration, be.getLocation()));
                     ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
                     TimeoutException timeout = assertThrows(TimeoutException.class,
-                            () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, 1, sender));
+                            () -> readWithTimeout(fe, 1, sender));
                     assertTrue(timeout.getMessage().contains("firstBatchTimeoutSeconds=1"));
                     assertTrue(worker.awaitingCancel.await(3, TimeUnit.SECONDS));
                     assertTrue(sender.records.isEmpty());
@@ -280,7 +349,7 @@ public class FlightQueryTest {
                 worker.schemaOnly = true;
                 worker.awaitingCancel = new CountDownLatch(1);
                 ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
-                FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, 1, sender);
+                readWithTimeout(fe, 1, sender);
                 assertTrue(worker.awaitingCancel.await(3, TimeUnit.SECONDS));
                 assertEquals(Arrays.asList(10L, 11L),
                         sender.records.stream().map(r -> r.getColumn(0).asLong()).collect(Collectors.toList()));
@@ -288,7 +357,7 @@ public class FlightQueryTest {
                 coordinator.unavailableTicket = 1;
                 worker.awaitingCancel = new CountDownLatch(1);
                 TimeoutException failure = assertThrows(TimeoutException.class,
-                        () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, 1, sender));
+                        () -> readWithTimeout(fe, 1, sender));
                 assertTrue(Arrays.stream(failure.getSuppressed()).anyMatch(error ->
                         error instanceof FlightRuntimeException && ((FlightRuntimeException) error).status().code() == FlightStatusCode.UNAVAILABLE));
                 assertEquals(2, sender.records.size());
@@ -306,7 +375,7 @@ public class FlightQueryTest {
                 coordinator.endpoints = Collections.singletonList(endpoint(1));
                 coordinator.delaySecondBatch = true;
                 ArrowBatchRecordsTest.CapturingSender sender = new ArrowBatchRecordsTest.CapturingSender();
-                FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, 1, sender);
+                readWithTimeout(fe, 1, sender);
                 assertEquals(2, sender.records.size());
                 assertEquals(Collections.singletonList(1), coordinator.streams);
             }
@@ -324,7 +393,7 @@ public class FlightQueryTest {
                 coordinator.endpoints = Collections.singletonList(new FlightEndpoint(endpoint(1).getTicket(),
                         Instant.now().plusSeconds(60), be.getLocation()));
                 FlightRuntimeException failure = assertThrows(FlightRuntimeException.class,
-                        () -> FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, MEMORY, 5,
+                        () -> readWithTimeout(fe, 5,
                                 new ArrowBatchRecordsTest.CapturingSender()));
                 assertEquals(FlightStatusCode.CANCELLED, failure.status().code());
                 assertTrue(coordinator.streams.isEmpty());
@@ -332,7 +401,14 @@ public class FlightQueryTest {
         }
     }
 
-    private static FlightServer start(Producer producer, CallHeaderAuthenticator auth) throws Exception {
+    private static void readWithTimeout(FlightServer fe, long seconds, RecordSender sender) throws Exception {
+        Configuration config = Configuration.newDefault();
+        config.set("maxMemoryBytes", MEMORY);
+        config.set("firstBatchTimeoutSeconds", seconds);
+        FlightQuery.read(fe.getLocation(), "reader", "secret", SQL, new StarRocksReader.Options(config), sender, ZoneOffset.UTC);
+    }
+
+    static FlightServer start(Producer producer, CallHeaderAuthenticator auth) throws Exception {
         return FlightServer.builder(producer.allocator, LOOPBACK, producer).headerAuthenticator(auth).build().start();
     }
 
@@ -346,7 +422,7 @@ public class FlightQueryTest {
         };
     }
 
-    private static CallHeaderAuthenticator feAuth() {
+    static CallHeaderAuthenticator feAuth() {
         return new GeneratedBearerTokenAuthenticator(new BasicCallHeaderAuthenticator((username, password) -> {
             if (!"reader".equals(username) || !"secret".equals(password)) {
                 throw CallStatus.UNAUTHENTICATED.toRuntimeException();
@@ -355,13 +431,17 @@ public class FlightQueryTest {
         }));
     }
 
-    private static FlightEndpoint endpoint(int id, Location... locations) {
+    static FlightEndpoint endpoint(int id, Location... locations) {
         FlightSql.TicketStatementQuery ticket = FlightSql.TicketStatementQuery.newBuilder()
                 .setStatementHandle(ByteString.copyFrom(new byte[]{(byte) id})).build();
         return new FlightEndpoint(new Ticket(Any.pack(ticket).toByteArray()), locations);
     }
 
-    private static class Producer extends NoOpFlightSqlProducer {
+    private static FlightEndpoint replayable(int id, Location... locations) {
+        return new FlightEndpoint(endpoint(id).getTicket(), Instant.now().plusSeconds(60), locations);
+    }
+
+    static class Producer extends NoOpFlightSqlProducer {
         final BufferAllocator allocator;
         final List<String> statements = new CopyOnWriteArrayList<>();
         final List<Integer> streams = new CopyOnWriteArrayList<>();

@@ -10,9 +10,9 @@
 
 如果 TLS 在负载均衡器终止，请让 FE 代理公布 DataX 可达的 TLS 地址。例如，服务端可将 `arrow_flight_proxy` 配置为 `grpcs://flight.example.com:443`，对应的 reader 参数 `flightUri` 为 `grpc+tls://flight.example.com:443`。
 
-通过负载均衡器或 SSH 隧道读取时，FE 可能公布内网地址。如果候选地址均不可达、不能凭 ticket 取数，或不符合 TLS 要求，且当前 ticket 尚未输出任何行，reader 会用原先认证的 FE 连接再取一次同一张 ticket。FE 代理可以处理代理 ticket。仅能由 BE 处理的 ticket 仍需要从 DataX 直连相应的 BE。长查询遇到负载均衡器空闲超时时，请检查该入口的 HTTP/2 空闲超时设置。
+FE 可能返回多个取数地址。DataX 会跳过不符合 TLS 要求的地址；如果能确认本机在发出 DoGet 前建连失败（例如 TCP 连接被拒绝），还可以尝试下一个地址或原 FE。仅能由 BE 处理的 ticket 仍需要从 DataX 直连相应的 BE。
 
-如果 DoGet 已发出，但在 `firstBatchTimeoutSeconds` 内未收到首个非空批次或正常结束信号，reader 会取消本次读取。服务端可能已消费结果，只有 Flight endpoint 明确提供仍然有效的 `expiration_time` 时，reader 才会在剩余候选地址或原 FE 重试。其他情况会报告超时，以免第二次取数遗漏已被消费的行。对首批生成较慢的聚合或排序查询，可调大该参数。
+DoGet 一旦可能送达，服务端就可能已经从结果队列中取走数据，即使 DataX 还没收到第一行。遇到首批超时或远端返回 `UNAVAILABLE` 等可重试状态时，只有 endpoint 明确提供尚未到期的 `expiration_time`，且当前 ticket 尚未输出任何行，reader 才会重读。缺少重放保证时，作业会报错。通过负载均衡器、代理或 SSH 隧道访问时，应让 FE 公布一个认证和取数均可用的地址。首批生成较慢的查询可调大 `firstBatchTimeoutSeconds`。
 
 ```bash
 tar -xzf starrocksreader.tar.gz -C "$DATAX_HOME/plugin/reader"
@@ -37,7 +37,14 @@ gRPC 的 HTTP/2 帧日志会在 DEBUG 级别记录认证头和查询数据。将
 | `username`、`password` | StarRocks 用户和密码。用户名必填，密码默认空字符串。 |
 | `querySql` | 必填，非空 SQL 字符串数组。使用有读取权限的账户，在 SQL 中明确指定库、表、列和过滤条件。跨 catalog 查询可以使用 `catalog.db.table`。需要语句级变量时，可在 SELECT 后加 `/*+ SET_VAR(...) */` 提示。 |
 | `maxMemoryBytes` | 单个 task 的 Arrow allocator 内存上限，默认 268435456 字节（256 MiB）。并行 task 各有自己的上限，JVM 堆和网络缓冲另计。 |
+| `authTimeoutSeconds` | 连接 FE 后完成 Flight 握手和认证的 RPC 时限，正整数，默认 15 秒。作业预检和各读取任务均使用此值。 |
+| `flightInfoTimeoutSeconds` | 每条 SQL 从提交到取得 FlightInfo 的 RPC 时限，正整数，默认 300 秒。规划或启动较慢的查询可以单独调大。 |
 | `firstBatchTimeoutSeconds` | 每次 DoGet 等待首个非空批次或空结果正常结束的秒数，正整数，默认 60。收到首批后，后续批次不受此超时限制。 |
+| `closeSessionTimeoutMillis` | 发送 CloseSession 后等待 FE 响应的时限，正整数，默认 250 毫秒。部分旧版 FE 会释放会话但不结束响应；此时等待到期后继续收尾。 |
+| `temporalColumns` | 按 SELECT 列序号指定逻辑类型，用于旧版 StarRocks 的 Utf8 DATE/DATETIME 和 Float64 TIME。序号从 1 开始。例如 `{"2":"DATE","3":"DATETIME","4":"TIME"}`。原生 Date32 和微秒 Timestamp 自动识别。多条 SQL 共用此映射；每条 SQL 的对应位置都必须存在且类型匹配。 |
+| `timeColumns` | 指定 TIME 列的简写，例如 `[4]`。同一列只能在两个参数之一声明。 |
+
+正常作业在 writer 执行 `preSql` 前先连接 FE 并认证。预检不执行业务 SQL。认证通过后若查询、取数或写入失败，已执行的目标端 `preSql` 不会由 reader 回滚。
 
 每条 SQL 对应一个 task，按顺序消费该查询返回的各个 endpoint。单条 SQL 配置多个 channel 仍只生成一个 task。要并行扫描同一张表，可配置多条范围互斥且覆盖所需数据的 SQL，并提高 `job.setting.speed.channel`。每条 SQL 独立执行，并发更新时各查询可能读到不同版本。多 task 之间没有全局行序保证。
 
@@ -48,13 +55,21 @@ gRPC 的 HTTP/2 帧日志会在 DEBUG 级别记录认证头和查询数据。将
 | Boolean、带符号整数 | BoolColumn、LongColumn |
 | Float、Double、Decimal128/256 | DoubleColumn。十进制定点数通过 BigDecimal 转换，保留原始精度和 scale。以 Decimal 编码的 LARGEINT 同样按定点数处理。 |
 | Utf8、Binary | StringColumn、BytesColumn。JSON 文本保持原值。 |
-| Date32、Timestamp（微秒） | StringColumn，使用 SQL 日期或日期时间文本，保留微秒。支持无时区和 UTC 的微秒时间戳。 |
+| Date32、Timestamp（微秒） | DateColumn。JDBC writer 可按日期类型绑定，MongoDB writer 的 `type=date` 写入 BSON 日期。调用 `asString()` 仍得到 SQL 日期或日期时间文本，保留微秒。支持无时区和 UTC 的微秒时间戳。 |
 | Null | 空值。支持类型中的空值保留为对应 DataX 类型的 null。 |
 
-对于以 Arrow 微秒时间戳返回的 DATETIME，`asString()` 保留原始微秒，`asDate()` 按作业的 `common.column.timeZone` 将墙钟时间转换为毫秒。JDBC writer 直接使用这个毫秒值绑定 TIMESTAMP。旧版本服务端若将 DATETIME 返回为 Utf8，reader 会按普通文本传递，下游调用 `asDate()` 时仍使用 DataX 的文本日期格式。
+将日期列写入 MongoDB 时，目标字段配置为 `type=date` 即可保存为 BSON 日期。普通字符串写入该目标类型时按 DataX 配置的日期格式解析，无法转换的整行进入脏数据处理。对以 Utf8 传输的 StarRocks 日期和带小数秒的时间戳，请用 `temporalColumns` 明确类型，以保留源值的日期语义和毫秒精度。若要写入字符串字段，本仓库的 MongoDB writer 支持 `type=string`；使用旧 writer 时也可在源 SQL 中将该列转换为 VARCHAR。
+
+Date32 的毫秒值对应源日期的 UTC 零点。对于 DATETIME，`asDate()`、`asLong()` 和 BSON 日期按 `common.column.timeZone` 将源墙钟时间换算为 Unix 毫秒，适用于历史日期。旧版 FE/BE 用 Utf8 编码的日期可通过 `temporalColumns` 指定类型，保留原始文本及小数秒；未指定的 Utf8 按普通文本处理。
+
+本仓库的 JDBC writer 会向列请求 SQL 年月日和时分秒，独立处理 JDBC DATE 及 1582-10-15 之前的 DATETIME。MySQL 驱动使用绑定参数传入规范日期文本，其他驱动使用 JDBC 4.2 的 LocalDate/LocalDateTime 绑定。历史 DATETIME 按毫秒精度写入。这个路径已验证 H2 的实际数据库值和 Connector/J 5.1.34 产生的 SQL。对未验证驱动的历法缺口日期（1582-10-05 至 1582-10-14）会明确报错；文本与 BSON 仍能保留这些日期。
+
+使用此 JDBC 行为需要配套更新宿主的 `datax-common` 和目标 JDBC writer。仅替换 reader 时，旧 JDBC writer 仍按毫秒值和驱动自身的日历绑定。对于按 instant 写入的现代 TIMESTAMP，目标为无时区字段且要求保留墙钟时间时，应让 JDBC 驱动时区与作业时区一致。
 
 部分 StarRocks 版本通过 Flight 将 HLL、BITMAP、PERCENTILE 返回为 null 的 Binary 列，此时 reader 也输出 null 的 BytesColumn。需要统计结果时，可在查询中先计算基数或分位数。
 
 插件使用当前 DataX 安装中的 `datax-common`。如果旧版 `DoubleColumn.asDouble()` 无法解析正无穷 `Infinity`，可以通过 `asString()` 读取该值，或升级包含此修复的 DataX。
 
-映射取决于服务端返回的 Arrow schema。例如服务端以浮点秒数编码的 TIME 会输出 DoubleColumn。ARRAY、MAP、STRUCT 等嵌套向量需要先在 SQL 中转成标量或 JSON 文本。对不支持的向量类型，reader 会报告列名和类型并使任务失败。
+StarRocks 将 TIME 和普通 DOUBLE 都编码为 Float64。配置 `timeColumns` 后，JDBC TIME 可将指定列的 `3723.0` 秒写为 `01:02:03`。JDBC TIME 只能表示一天内的时刻；负值和满 24 小时的时长请写入数值列以保留秒数。ARRAY、MAP、STRUCT 等嵌套向量需要先在 SQL 中转成标量或 JSON 文本。对不支持的向量类型，reader 会报告列名和类型并使任务失败。
+
+修改类型映射或 writer 绑定方式后，可运行[跨 writer 回归测试](../it/README.md)，检查实际 JDBC 写入、BSON 编码与 CSV 输出。

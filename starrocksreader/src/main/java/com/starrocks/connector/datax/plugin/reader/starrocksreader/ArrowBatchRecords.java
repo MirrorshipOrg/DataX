@@ -3,6 +3,7 @@ package com.starrocks.connector.datax.plugin.reader.starrocksreader;
 import com.alibaba.datax.common.element.BoolColumn;
 import com.alibaba.datax.common.element.BytesColumn;
 import com.alibaba.datax.common.element.Column;
+import com.alibaba.datax.common.element.DateColumn.DateType;
 import com.alibaba.datax.common.element.DoubleColumn;
 import com.alibaba.datax.common.element.LongColumn;
 import com.alibaba.datax.common.element.Record;
@@ -23,23 +24,12 @@ import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 
 import java.nio.charset.StandardCharsets;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeFormatterBuilder;
-import java.time.temporal.ChronoField;
-import java.util.Date;
+import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 
 final class ArrowBatchRecords {
-    private static final DateTimeFormatter DATETIME = new DateTimeFormatterBuilder()
-            .appendPattern("uuuu-MM-dd HH:mm:ss")
-            .appendFraction(ChronoField.NANO_OF_SECOND, 0, 6, true)
-            .toFormatter(Locale.ROOT);
-
     private interface ColumnReader {
         Column read(int row);
     }
@@ -48,11 +38,21 @@ final class ArrowBatchRecords {
     private final ColumnReader[] readers;
 
     ArrowBatchRecords(VectorSchemaRoot batch, ZoneId jobTimeZone) {
+        this(batch, jobTimeZone, Collections.<Integer, DateType>emptyMap());
+    }
+
+    ArrowBatchRecords(VectorSchemaRoot batch, ZoneId jobTimeZone, Map<Integer, DateType> temporalColumns) {
         this.batch = batch;
         List<FieldVector> vectors = batch.getFieldVectors();
+        for (int ordinal : temporalColumns.keySet()) {
+            if (ordinal < 1 || ordinal > vectors.size()) {
+                throw new IllegalArgumentException("Temporal column ordinal " + ordinal + " is outside the "
+                        + vectors.size() + "-column projection");
+            }
+        }
         readers = new ColumnReader[vectors.size()];
         for (int i = 0; i < readers.length; i++) {
-            readers[i] = reader(vectors.get(i), jobTimeZone);
+            readers[i] = reader(vectors.get(i), jobTimeZone, temporalColumns.get(i + 1));
         }
     }
 
@@ -66,10 +66,13 @@ final class ArrowBatchRecords {
         }
     }
 
-    private static ColumnReader reader(FieldVector vector, ZoneId jobTimeZone) {
+    private static ColumnReader reader(FieldVector vector, ZoneId jobTimeZone, DateType hint) {
         if (vector.getField().getDictionary() != null) {
             throw new IllegalArgumentException("Unsupported Arrow dictionary encoding for column '"
                     + vector.getName() + "'. Return an unencoded scalar in the source query.");
+        }
+        if (hint != null) {
+            checkTemporalType(vector, hint);
         }
         switch (vector.getMinorType()) {
             case NULL:
@@ -88,6 +91,9 @@ final class ArrowBatchRecords {
                 return row -> new DoubleColumn(floats.isNull(row) ? null : Float.toString(floats.get(row)));
             case FLOAT8:
                 Float8Vector doubles = (Float8Vector) vector;
+                if (hint == DateType.TIME) {
+                    return row -> new StarRocksTimeColumn(doubles.isNull(row) ? null : Double.toString(doubles.get(row)));
+                }
                 return row -> new DoubleColumn(doubles.isNull(row) ? null : Double.toString(doubles.get(row)));
             case DECIMAL:
                 DecimalVector decimals = (DecimalVector) vector;
@@ -97,14 +103,16 @@ final class ArrowBatchRecords {
                 return row -> new DoubleColumn(wideDecimals.getObject(row));
             case VARCHAR:
                 VarCharVector strings = (VarCharVector) vector;
-                return row -> new StringColumn(strings.isNull(row) ? null
-                        : new String(strings.get(row), StandardCharsets.UTF_8));
+                if (hint != null) {
+                    return row -> StarRocksDateColumn.fromText(utf8(strings, row), hint, jobTimeZone);
+                }
+                return row -> new StringColumn(utf8(strings, row));
             case VARBINARY:
                 VarBinaryVector bytes = (VarBinaryVector) vector;
                 return row -> new BytesColumn(bytes.isNull(row) ? null : bytes.get(row));
             case DATEDAY:
                 DateDayVector dates = (DateDayVector) vector;
-                return row -> new StringColumn(dates.isNull(row) ? null : LocalDate.ofEpochDay(dates.get(row)).toString());
+                return row -> StarRocksDateColumn.date(dates.isNull(row) ? null : dates.get(row));
             case TIMESTAMPMICRO:
             case TIMESTAMPMICROTZ:
                 String timezone = ((ArrowType.Timestamp) vector.getField().getType()).getTimezone();
@@ -113,7 +121,7 @@ final class ArrowBatchRecords {
                             + "' for column '" + vector.getName() + "'. Return a UTC or timezone-free timestamp.");
                 }
                 TimeStampVector times = (TimeStampVector) vector;
-                return row -> times.isNull(row) ? new StringColumn() : new TimestampColumn(times.get(row), jobTimeZone);
+                return row -> StarRocksDateColumn.timestamp(times.isNull(row) ? null : times.get(row), jobTimeZone);
             default:
                 throw new IllegalArgumentException("Unsupported Arrow type " + vector.getField().getType()
                         + " for column '" + vector.getName() + "'. CAST the column to a supported scalar type"
@@ -121,23 +129,31 @@ final class ArrowBatchRecords {
         }
     }
 
-    private static final class TimestampColumn extends StringColumn {
-        private final long epochMillis;
+    private static String utf8(VarCharVector vector, int row) {
+        return vector.isNull(row) ? null : new String(vector.get(row), StandardCharsets.UTF_8);
+    }
 
-        TimestampColumn(long micros, ZoneId jobTimeZone) {
-            this(LocalDateTime.ofEpochSecond(Math.floorDiv(micros, 1_000_000L),
-                    (int) Math.floorMod(micros, 1_000_000L) * 1000, ZoneOffset.UTC), jobTimeZone);
+    private static void checkTemporalType(FieldVector vector, DateType hint) {
+        switch (hint) {
+            case TIME:
+                if (vector instanceof Float8Vector) {
+                    return;
+                }
+                break;
+            case DATE:
+                if (vector instanceof VarCharVector || vector instanceof DateDayVector) {
+                    return;
+                }
+                break;
+            case DATETIME:
+                if (vector instanceof VarCharVector || vector instanceof TimeStampVector) {
+                    return;
+                }
+                break;
+            default:
+                throw new AssertionError(hint);
         }
-
-        private TimestampColumn(LocalDateTime wallClock, ZoneId jobTimeZone) {
-            super(DATETIME.format(wallClock));
-            // Match DataX's Calendar choice when local time repeats at the end of DST.
-            epochMillis = wallClock.atZone(jobTimeZone).withLaterOffsetAtOverlap().toInstant().toEpochMilli();
-        }
-
-        @Override
-        public Date asDate() {
-            return new Date(epochMillis);
-        }
+        throw new IllegalArgumentException("Temporal hint " + hint + " is incompatible with column '"
+                + vector.getName() + "' of Arrow type " + vector.getField().getType());
     }
 }

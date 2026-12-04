@@ -18,8 +18,6 @@ import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.ReplaceOneModel;
 import com.mongodb.client.model.UpdateOptions;
 import org.bson.types.ObjectId;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -57,7 +55,6 @@ public class MongoDBWriter extends Writer{
 
     public static class Task extends Writer.Task {
 
-        private static final Logger logger = LoggerFactory.getLogger(Task.class);
         private   Configuration       writerSliceConfig;
 
         private MongoClient mongoClient;
@@ -116,9 +113,6 @@ public class MongoDBWriter extends Writer{
                 }
                 col.deleteMany(query);
             }
-            if(logger.isDebugEnabled()) {
-                logger.debug("After job prepare(), originalConfig now is:[\n{}\n]", writerSliceConfig.toJSON());
-            }
         }
 
         @Override
@@ -145,17 +139,27 @@ public class MongoDBWriter extends Writer{
             }
         }
 
-        private void doBatchInsert(MongoCollection<BasicDBObject> collection, List<Record> writerBuffer, JSONArray columnMeta) {
+        void doBatchInsert(MongoCollection<BasicDBObject> collection, List<Record> writerBuffer, JSONArray columnMeta) {
 
             List<BasicDBObject> dataList = new ArrayList<BasicDBObject>();
 
-            for(Record record : writerBuffer) {
+            records: for(Record record : writerBuffer) {
 
                 BasicDBObject data = new BasicDBObject();
 
                 for(int i = 0; i < record.getColumnNumber(); i++) {
 
                     String type = columnMeta.getJSONObject(i).getString(KeyConstant.COLUMN_TYPE);
+                    Column column = record.getColumn(i);
+                    if (column instanceof StringColumn && Column.Type.DATE.name().equalsIgnoreCase(type)) {
+                        try {
+                            data.put(columnMeta.getJSONObject(i).getString(KeyConstant.COLUMN_NAME), column.asDate());
+                        } catch (DataXException e) {
+                            super.getTaskPluginCollector().collectDirtyRecord(record, e);
+                            continue records;
+                        }
+                        continue;
+                    }
                     //空记录处理
                     if (Strings.isNullOrEmpty(record.getColumn(i).asString())) {
                         if (KeyConstant.isArrayType(type.toLowerCase())) {
@@ -249,6 +253,9 @@ public class MongoDBWriter extends Writer{
                         if (Column.Type.DATE.name().equalsIgnoreCase(type)) {
                             data.put(columnMeta.getJSONObject(i).getString(KeyConstant.COLUMN_NAME),
                                     record.getColumn(i).asDate());
+                        } else if (Column.Type.STRING.name().equalsIgnoreCase(type)) {
+                            data.put(columnMeta.getJSONObject(i).getString(KeyConstant.COLUMN_NAME),
+                                    record.getColumn(i).asString());
                         } else {
                             super.getTaskPluginCollector().collectDirtyRecord(record, "record's [" + i + "] column's type should be: " + type);
                         }
@@ -285,6 +292,9 @@ public class MongoDBWriter extends Writer{
                     }
                 }
                 dataList.add(data);
+            }
+            if (dataList.isEmpty()) {
+                return;
             }
             /**
              * 如果存在重复的值覆盖

@@ -1,6 +1,7 @@
 package com.starrocks.connector.datax.plugin.reader.starrocksreader;
 
 import com.alibaba.datax.common.plugin.RecordSender;
+import com.alibaba.datax.common.util.Configuration;
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.apache.arrow.flight.Action;
 import org.apache.arrow.flight.CallOptions;
@@ -12,6 +13,9 @@ import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.LocationSchemes;
+import org.apache.arrow.flight.auth2.BasicAuthCredentialWriter;
+import org.apache.arrow.flight.auth2.ClientBearerHeaderHandler;
+import org.apache.arrow.flight.auth2.ClientIncomingAuthHeaderMiddleware;
 import org.apache.arrow.flight.grpc.CredentialCallOption;
 import org.apache.arrow.flight.sql.FlightSqlClient;
 import org.apache.arrow.memory.BufferAllocator;
@@ -20,7 +24,11 @@ import org.apache.arrow.vector.VectorSchemaRoot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
 import java.net.URI;
+import java.net.UnknownHostException;
+import java.nio.channels.UnresolvedAddressException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -41,22 +49,25 @@ final class FlightQuery {
 
     static void read(Location location, String username, String password, String sql,
                      long maxMemoryBytes, RecordSender sender) throws Exception {
-        read(location, username, password, sql, maxMemoryBytes, StarRocksReader.DEFAULT_FIRST_BATCH_TIMEOUT_SECONDS, sender);
+        Configuration config = Configuration.newDefault();
+        config.set("maxMemoryBytes", maxMemoryBytes);
+        read(location, username, password, sql, new StarRocksReader.Options(config), sender, ZoneOffset.UTC);
     }
 
-    static void read(Location location, String username, String password, String sql,
-                     long maxMemoryBytes, long firstBatchTimeoutSeconds, RecordSender sender) throws Exception {
-        read(location, username, password, sql, maxMemoryBytes, firstBatchTimeoutSeconds, sender, ZoneOffset.UTC);
+    static void probe(Location location, String username, String password, StarRocksReader.Options options) throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(options.maxMemoryBytes);
+             ClientResource connection = new ClientResource(allocator, location)) {
+            CredentialCallOption token = connection.authenticate(username, password, options.authTimeoutSeconds);
+            closeSession(connection.client, token, options.closeSessionTimeoutMillis);
+        }
     }
 
-    static void read(Location location, String username, String password, String sql,
-                     long maxMemoryBytes, long firstBatchTimeoutSeconds, RecordSender sender, ZoneId jobTimeZone)
-            throws Exception {
-        try (BufferAllocator allocator = new RootAllocator(maxMemoryBytes);
+    static void read(Location location, String username, String password, String sql, StarRocksReader.Options options,
+                     RecordSender sender, ZoneId jobTimeZone) throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(options.maxMemoryBytes);
              ClientResource connection = new ClientResource(allocator, location)) {
             FlightClient coordinator = connection.client;
-            CredentialCallOption token = coordinator.authenticateBasicToken(username, password)
-                    .orElseThrow(() -> new IllegalStateException("Flight server did not return a bearer token"));
+            CredentialCallOption token = connection.authenticate(username, password, options.authTimeoutSeconds);
             ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1, task -> {
                 Thread thread = new Thread(task, "starrocksreader-first-batch");
                 thread.setDaemon(true);
@@ -64,13 +75,14 @@ final class FlightQuery {
             });
             timer.setRemoveOnCancelPolicy(true);
             try {
-                FlightInfo info = new FlightSqlClient(coordinator).execute(sql, token);
+                FlightInfo info = new FlightSqlClient(coordinator).execute(sql, token,
+                        CallOptions.timeout(options.flightInfoTimeoutSeconds, TimeUnit.SECONDS));
                 for (FlightEndpoint endpoint : info.getEndpoints()) {
-                    readEndpoint(endpoint, location, coordinator, token, allocator, sender, timer, firstBatchTimeoutSeconds, jobTimeZone);
+                    readEndpoint(endpoint, location, coordinator, token, allocator, sender, timer, options, jobTimeZone);
                 }
             } finally {
                 timer.shutdownNow();
-                closeSession(coordinator, token);
+                closeSession(coordinator, token, options.closeSessionTimeoutMillis);
             }
         }
     }
@@ -78,16 +90,12 @@ final class FlightQuery {
     private static void readEndpoint(FlightEndpoint endpoint, Location coordinatorLocation,
                                      FlightClient coordinator, CredentialCallOption token,
                                      BufferAllocator allocator, RecordSender sender, ScheduledThreadPoolExecutor timer,
-                                     long firstBatchTimeoutSeconds, ZoneId jobTimeZone) throws Exception {
+                                     StarRocksReader.Options options, ZoneId jobTimeZone) throws Exception {
         List<Location> advertised = endpoint.getLocations();
         boolean triedCoordinator = false;
         Exception firstFailure = null;
-        boolean timedOut = false;
+        boolean mayHaveConsumedTicket = false;
         for (int i = 0; i <= advertised.size(); i++) {
-            if (timedOut && !endpoint.getExpirationTime().filter(expiry -> expiry.isAfter(Instant.now())).isPresent()) {
-                // A silent peer may already have consumed part of this ticket on the server.
-                break;
-            }
             // Behind a proxy the advertised workers can be private or use an incompatible transport.
             boolean fallback = i == advertised.size();
             Location location = fallback ? coordinatorLocation : advertised.get(i);
@@ -101,36 +109,46 @@ final class FlightQuery {
             triedCoordinator |= reuse;
             boolean startedOutput = false;
             // Other authorities receive the query ticket only. StarRocks BE resolves it to the result fragment.
-            try (ClientResource worker = reuse ? null : new ClientResource(allocator, location);
-                 StreamResource resource = new StreamResource(reuse ? coordinator.getStream(endpoint.getTicket(), token)
-                         : worker.client.getStream(endpoint.getTicket()), timer)) {
-                FlightStream stream = resource.stream;
-                boolean hasBatch = awaitFirstBatch(stream, timer, firstBatchTimeoutSeconds);
-                if (!stream.hasRoot()) {
+            try (ClientResource worker = reuse ? null : new ClientResource(allocator, location)) {
+                // Check immediately before DoGet, since resolving the next worker may take time.
+                if (mayHaveConsumedTicket && !canReplay(endpoint)) {
+                    break;
+                }
+                try (StreamResource resource = new StreamResource(reuse ? coordinator.getStream(endpoint.getTicket(), token)
+                        : worker.client.getStream(endpoint.getTicket()), timer)) {
+                    FlightStream stream = resource.stream;
+                    boolean hasBatch = awaitFirstBatch(stream, timer, options.firstBatchTimeoutSeconds);
+                    if (!stream.hasRoot()) {
+                        return;
+                    }
+                    VectorSchemaRoot batch = stream.getRoot();
+                    ArrowBatchRecords records = new ArrowBatchRecords(batch, jobTimeZone, options.temporalColumns);
+                    while (hasBatch) {
+                        if (batch.getRowCount() > 0) {
+                            startedOutput = true;
+                            records.send(sender);
+                        }
+                        hasBatch = stream.next();
+                    }
                     return;
                 }
-                VectorSchemaRoot batch = stream.getRoot();
-                ArrowBatchRecords records = new ArrowBatchRecords(batch, jobTimeZone);
-                while (hasBatch) {
-                    if (batch.getRowCount() > 0) {
-                        startedOutput = true;
-                        records.send(sender);
-                    }
-                    hasBatch = stream.next();
-                }
-                return;
             } catch (TimeoutException | FlightRuntimeException e) {
                 boolean terminal;
                 if (e instanceof TimeoutException) {
-                    timedOut = true;
+                    mayHaveConsumedTicket = true;
                     terminal = false;
                 } else {
-                    FlightStatusCode code = ((FlightRuntimeException) e).status().code();
+                    FlightRuntimeException failure = (FlightRuntimeException) e;
+                    FlightStatusCode code = failure.status().code();
                     boolean retryable = code == FlightStatusCode.UNAVAILABLE || (!reuse && code == FlightStatusCode.UNAUTHENTICATED);
+                    // A remote status, including an authentication error from a proxy, cannot prove that
+                    // the backend has not dequeued a batch. Only local connection setup failures can.
+                    mayHaveConsumedTicket |= !(code == FlightStatusCode.UNAVAILABLE && failedToConnect(failure));
                     terminal = code == FlightStatusCode.CANCELLED || (!fallback && !retryable);
                 }
                 // After any row reaches DataX, another replica could replay the same rows.
-                if (startedOutput || terminal || Thread.currentThread().isInterrupted()) {
+                if (startedOutput || terminal || Thread.currentThread().isInterrupted()
+                        || (!fallback && mayHaveConsumedTicket && !canReplay(endpoint))) {
                     if (firstFailure != null) {
                         e.addSuppressed(firstFailure);
                     }
@@ -147,6 +165,21 @@ final class FlightQuery {
             throw firstFailure;
         }
         throw new IllegalArgumentException("Flight endpoint has no supported location with compatible transport security");
+    }
+
+    private static boolean canReplay(FlightEndpoint endpoint) {
+        return endpoint.getExpirationTime().filter(expiry -> expiry.isAfter(Instant.now())).isPresent();
+    }
+
+    private static boolean failedToConnect(FlightRuntimeException failure) {
+        for (Throwable cause = failure.getCause(); cause != null; cause = cause.getCause()) {
+            // Includes Netty's ConnectTimeoutException, which extends ConnectException.
+            if (cause instanceof ConnectException || cause instanceof NoRouteToHostException
+                    || cause instanceof UnknownHostException || cause instanceof UnresolvedAddressException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean awaitFirstBatch(FlightStream stream, ScheduledThreadPoolExecutor timer, long seconds)
@@ -256,10 +289,23 @@ final class FlightQuery {
     }
 
     static final class ClientResource implements AutoCloseable {
+        private final ClientIncomingAuthHeaderMiddleware.Factory authHeaders =
+                new ClientIncomingAuthHeaderMiddleware.Factory(new ClientBearerHeaderHandler());
         private final FlightClient client;
 
         ClientResource(BufferAllocator allocator, Location location) {
-            client = FlightClient.builder(allocator, location).build();
+            client = FlightClient.builder(allocator, location).intercept(authHeaders).build();
+        }
+
+        CredentialCallOption authenticate(String username, String password, long seconds) {
+            // Arrow 15 authenticateBasicToken does not accept RPC options. Use the same handshake and token middleware.
+            client.handshake(new CredentialCallOption(new BasicAuthCredentialWriter(username, password)),
+                    CallOptions.timeout(seconds, TimeUnit.SECONDS));
+            CredentialCallOption token = authHeaders.getCredentialCallOption();
+            if (token == null) {
+                throw new IllegalStateException("Flight server did not return a bearer token");
+            }
+            return token;
         }
 
         @Override
@@ -286,10 +332,10 @@ final class FlightQuery {
         }
     }
 
-    private static void closeSession(FlightClient client, CredentialCallOption token) {
+    private static void closeSession(FlightClient client, CredentialCallOption token, long timeoutMillis) {
         try {
             // Arrow 15 predates the convenience method. CloseSessionRequest serializes to zero bytes.
-            client.doAction(new Action("CloseSession", new byte[0]), token, CallOptions.timeout(5, TimeUnit.SECONDS))
+            client.doAction(new Action("CloseSession", new byte[0]), token, CallOptions.timeout(timeoutMillis, TimeUnit.MILLISECONDS))
                     .forEachRemaining(result -> { });
         } catch (FlightRuntimeException e) {
             FlightStatusCode code = e.status().code();
