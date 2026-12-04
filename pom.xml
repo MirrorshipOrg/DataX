@@ -108,6 +108,15 @@
         <module>kuduwriter</module>
     </modules>
 
+    <profiles>
+        <profile>
+            <id>starrocks-writer-it</id>
+            <modules>
+                <module>starrocksreader/it</module>
+            </modules>
+        </profile>
+    </profiles>
+
     <dependencyManagement>
         <dependencies>
             <dependency>
