@@ -1,0 +1,20 @@
+{
+    "job": {
+        "setting": { "speed": { "channel": 1 } },
+        "content": [{
+            "reader": {
+                "name": "starrocksreader",
+                "parameter": {
+                    "flightUri": "grpc+tcp://127.0.0.1:9408",
+                    "username": "datax_reader",
+                    "password": "",
+                    "querySql": ["SELECT id, name FROM example_db.users ORDER BY id"]
+                }
+            },
+            "writer": {
+                "name": "streamwriter",
+                "parameter": { "print": true }
+            }
+        }]
+    }
+}

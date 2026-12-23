@@ -18,8 +18,6 @@ import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.ReplaceOneModel;
 import com.mongodb.client.model.UpdateOptions;
 import org.bson.types.ObjectId;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -57,7 +55,6 @@ public class MongoDBWriter extends Writer{
 
     public static class Task extends Writer.Task {
 
-        private static final Logger logger = LoggerFactory.getLogger(Task.class);
         private   Configuration       writerSliceConfig;
 
         private MongoClient mongoClient;
@@ -116,9 +113,6 @@ public class MongoDBWriter extends Writer{
                 }
                 col.deleteMany(query);
             }
-            if(logger.isDebugEnabled()) {
-                logger.debug("After job prepare(), originalConfig now is:[\n{}\n]", writerSliceConfig.toJSON());
-            }
         }
 
         @Override
@@ -145,7 +139,7 @@ public class MongoDBWriter extends Writer{
             }
         }
 
-        private void doBatchInsert(MongoCollection<BasicDBObject> collection, List<Record> writerBuffer, JSONArray columnMeta) {
+        void doBatchInsert(MongoCollection<BasicDBObject> collection, List<Record> writerBuffer, JSONArray columnMeta) {
 
             List<BasicDBObject> dataList = new ArrayList<BasicDBObject>();
 
@@ -249,6 +243,9 @@ public class MongoDBWriter extends Writer{
                         if (Column.Type.DATE.name().equalsIgnoreCase(type)) {
                             data.put(columnMeta.getJSONObject(i).getString(KeyConstant.COLUMN_NAME),
                                     record.getColumn(i).asDate());
+                        } else if (Column.Type.STRING.name().equalsIgnoreCase(type)) {
+                            data.put(columnMeta.getJSONObject(i).getString(KeyConstant.COLUMN_NAME),
+                                    record.getColumn(i).asString());
                         } else {
                             super.getTaskPluginCollector().collectDirtyRecord(record, "record's [" + i + "] column's type should be: " + type);
                         }

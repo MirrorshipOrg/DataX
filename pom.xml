@@ -47,6 +47,7 @@
 
         <!-- reader -->
         <module>mysqlreader</module>
+        <module>starrocksreader</module>
         <module>drdsreader</module>
         <module>sqlserverreader</module>
         <module>postgresqlreader</module>
@@ -106,6 +107,15 @@
         <module>hbase20xsqlwriter</module>
         <module>kuduwriter</module>
     </modules>
+
+    <profiles>
+        <profile>
+            <id>starrocks-writer-it</id>
+            <modules>
+                <module>starrocksreader/it</module>
+            </modules>
+        </profile>
+    </profiles>
 
     <dependencyManagement>
         <dependencies>

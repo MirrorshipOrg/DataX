@@ -1,5 +1,6 @@
 package com.alibaba.datax.plugin.writer.hbase11xsqlwriter;
 
+import com.alibaba.datax.common.util.JdbcTemporalBinder;
 import com.alibaba.datax.common.element.Column;
 import com.alibaba.datax.common.element.Record;
 import com.alibaba.datax.common.exception.DataXException;
@@ -276,16 +277,25 @@ public class HbaseSQLWriterTask {
 
                 case Types.DATE:
                 case Constant.TYPE_UNSIGNED_DATE:
+                    if (JdbcTemporalBinder.bind(ps, pos, Types.DATE, col)) {
+                        break;
+                    }
                     ps.setDate(pos, new java.sql.Date(col.asDate().getTime()));
                     break;
 
                 case Types.TIME:
                 case Constant.TYPE_UNSIGNED_TIME:
+                    if (JdbcTemporalBinder.bind(ps, pos, Types.TIME, col)) {
+                        break;
+                    }
                     ps.setTime(pos, new java.sql.Time(col.asDate().getTime()));
                     break;
 
                 case Types.TIMESTAMP:
                 case Constant.TYPE_UNSIGNED_TIMESTAMP:
+                    if (JdbcTemporalBinder.bind(ps, pos, Types.TIMESTAMP, col)) {
+                        break;
+                    }
                     ps.setTimestamp(pos, new java.sql.Timestamp(col.asDate().getTime()));
                     break;
 

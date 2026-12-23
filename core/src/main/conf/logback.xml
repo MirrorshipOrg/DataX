@@ -137,6 +137,9 @@
         <appender-ref ref="PERF" />
     </logger>
 
+    <!-- HTTP/2 debug frames include Flight credentials and result data. -->
+    <logger name="io.grpc.netty" level="INFO" />
+
     <root level="${loglevel:-INFO}">
         <appender-ref ref="STDOUT" />
         <appender-ref ref="FILE" />

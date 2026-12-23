@@ -5,6 +5,7 @@ import com.alibaba.fastjson.JSON;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Date;
+import java.time.LocalDateTime;
 
 /**
  * Created by jingxing on 14-8-24.
@@ -55,6 +56,11 @@ public abstract class Column {
 	public abstract String asString();
 
 	public abstract Date asDate();
+
+	/** Optional calendar fields for JDBC DATE, TIME (clock part only), or TIMESTAMP binding. */
+	public LocalDateTime asJdbcCivilTime(int jdbcType) {
+		return null;
+	}
 
 	public abstract byte[] asBytes();
 

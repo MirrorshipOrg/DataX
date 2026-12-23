@@ -1,0 +1,9 @@
+{
+    "name": "starrocksreader",
+    "parameter": {
+        "flightUri": "grpc+tcp://127.0.0.1:9408",
+        "username": "datax_reader",
+        "password": "",
+        "querySql": ["SELECT id, name FROM example_db.users"]
+    }
+}

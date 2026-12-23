@@ -164,8 +164,6 @@ public class Engine {
 
         LOG.info("\n" + Engine.filterJobConfiguration(configuration) + "\n");
 
-        LOG.debug(configuration.toJSON());
-
         ConfigurationValidate.doValidate(configuration);
         Engine engine = new Engine();
         engine.start(configuration);

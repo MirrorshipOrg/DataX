@@ -81,7 +81,7 @@ public class DoubleColumn extends Column {
 		String string = (String) this.getRawData();
 
 		boolean isDoubleSpecific = string.equals("NaN")
-				|| string.equals("-Infinity") || string.equals("+Infinity");
+				|| string.equals("-Infinity") || string.equals("Infinity") || string.equals("+Infinity");
 		if (isDoubleSpecific) {
 			return Double.valueOf(string);
 		}

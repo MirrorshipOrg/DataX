@@ -1,0 +1,6 @@
+{
+    "name": "starrocksreader",
+    "class": "com.starrocks.connector.datax.plugin.reader.starrocksreader.StarRocksReader",
+    "description": "Read StarRocks queries with Arrow Flight SQL",
+    "developer": "StarRocks"
+}
